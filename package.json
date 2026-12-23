@@ -1,0 +1,17 @@
+{
+  "name": "memory-nav",
+  "version": "1.0.0",
+  "description": "Agent-managed knowledge tree MCP server with FTS5 search, relation graph and write guardrails",
+  "type": "module",
+  "bin": "src/server.js",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "zod": "^3.24.0"
+  }
+}

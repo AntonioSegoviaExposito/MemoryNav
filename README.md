@@ -1,0 +1,78 @@
+# MemoryNav
+
+MCP server for an agent-managed knowledge tree of concise Markdown notes. It replaces human-oriented note vaults with fast triage search (SQLite FTS5 BM25 + exact + regex), automatic folder/tag indexing, a bidirectional `related` graph, and write guardrails that keep notes short, structured and free of source-code dumps. Tool descriptions are complete usage manuals, so agents need no extra instructions.
+
+## Configuration
+
+Pass the memory root directory either as a CLI argument (`memory-nav /path/to/memory`) or via `MEMORY_DIR`.
+
+| Variable / Arg | Required | Meaning |
+|----------------|----------|---------|
+| `<path>` (CLI arg) or `MEMORY_DIR` | yes | Root directory of the knowledge tree (created automatically if missing) |
+
+Requires Node.js 22.13 or later (built-in `node:sqlite` with FTS5).
+
+opencode (`~/.config/opencode/opencode.json`):
+
+```json
+{
+  "mcp": {
+    "memory-nav": {
+      "type": "local",
+      "command": ["pnpm", "dlx", "github:AntonioSegoviaExposito/MemoryNav", "/Users/you/Documents/Memory"],
+      "enabled": true
+    }
+  }
+}
+```
+
+Clients using the `mcpServers` format (oh-my-pi, Claude Desktop, Cursor, …):
+
+```json
+{
+  "mcpServers": {
+    "memory-nav": {
+      "type": "stdio",
+      "command": "pnpm",
+      "args": ["dlx", "github:AntonioSegoviaExposito/MemoryNav", "/Users/you/Documents/Memory"]
+    }
+  }
+}
+```
+
+## Tools
+
+| Tool | Does |
+|------|------|
+| `memory_browse` | Automatic tree index by `path`, `depth` and optional `tags`: subfolders with note counts, notes (`path · title — subtitle [tags]`), and top existing tags with counts |
+| `memory_search` | Triage-first search: `fts` (BM25 over `title`, `subtitle`, `tags`, `path` by default, auto-falling back to bodies on 0 hits), `exact` (literal symbols/IDs), or `regex` (patterns), filterable by `path` and `tags` |
+| `memory_read` | Read a note (full body or line range `from`/`lines`) along with its outgoing `related` links and incoming `Backlinks` |
+| `memory_write` | Create or overwrite a note enforcing frontmatter, size and no-code guardrails (`force: true` overrides), plus duplicate-note hints on creation |
+| `memory_patch` | Surgical edits to `title`, `subtitle`, `tags` (`addTags`/`removeTags`), `related`, `oldText` -> `newText` or `append`, enforcing the same guardrails |
+| `memory_move` | Move or rename a note or folder subtree, rewriting `related` links across the tree and pruning empty folders |
+| `memory_delete` | Delete a note immediately, cleaning incoming `related` references and pruning empty folders |
+
+## Note Format & Guardrails
+
+Every note is a plain `.md` file on disk (source of truth):
+
+```markdown
+---
+title: "Payment token validation"
+subtitle: "How Google Pay tokens are verified before checkout completion"
+tags: [ucp, payment, google-pay]
+related: [ucp/flow/complete]
+---
+
+Concise rules, contracts, invariants and ASCII/mermaid flows.
+```
+
+By default, `memory_write` and `memory_patch` reject and **do not save** notes that break any guardrail unless `force: true` is passed:
+
+- **Body length:** max `10,000` characters (instructs the agent to summarize essential facts and retry).
+- **No source code:** blocks fenced programming language blocks (`js`, `ts`, `java`, `py`, `sql`, `bash`, …) and pasted code syntax while allowing inline `` `ClassName#method` `` references, ```` ```text ```` ASCII diagrams and ```` ```mermaid ```` diagrams.
+- **Metadata limits:** `title` ≤ `80` chars, `subtitle` ≤ `160` chars, `1–6` tags (auto-normalized to ASCII `kebab-case`), `0–5` `related` paths to existing notes.
+
+## Index
+
+The derived index lives at `<memory-root>/.memory-nav/index.db` (SQLite WAL + FTS5 `unicode61 remove_diacritics 2`). Hidden directories (`.` prefix) and symlinks are ignored. Before each call, `MemoryNav` incrementally checks `(mtime, size)` of `.md` files on disk and self-heals if files were added, edited or removed externally, or if `index.db` is deleted.
