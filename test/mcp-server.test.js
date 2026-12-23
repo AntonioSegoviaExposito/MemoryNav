@@ -94,12 +94,20 @@ test('MCP server exposes all 7 tools and executes full workflow over protocol', 
       assert.equal(unscoped.isError, true);
       assert.match(unscoped.content[0].text, /`path` is required: call memory_browse/);
 
-      // Read returns full note
+      // Timestamps are automatic and not exposed as inputs on write/patch
+      for (const name of ['memory_write', 'memory_patch']) {
+        const props = tools.find(t => t.name === name).inputSchema.properties;
+        assert.equal(props.created, undefined);
+        assert.equal(props.updated, undefined);
+      }
+
+      // Read returns full note including automatic timestamps
       const readRes = await client.callTool({
         name: 'memory_read',
         arguments: { path: 'api/orders', from: 1, lines: 5 },
       });
       assert.ok(!readRes.isError);
+      assert.match(readRes.content[0].text, /Created: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\nUpdated: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z/);
       assert.match(readRes.content[0].text, /\[Lines 1-1 of 1\]/);
     });
   } finally {

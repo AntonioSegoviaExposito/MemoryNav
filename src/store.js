@@ -18,6 +18,7 @@ import {
   normalizeRelated,
   normalizeStatus,
   normalizeTags,
+  nowTimestamp,
   parseNote,
   serializeNote,
 } from './note.js';
@@ -437,6 +438,8 @@ export class MemoryStore {
       out.push(`Status: ${note.status}${note.status === 'superseded' ? ' (historical: do not apply)' : ''}`);
     }
     if (note.source) out.push(`Source: ${note.source}`);
+    if (note.created) out.push(`Created: ${note.created}`);
+    if (note.updated) out.push(`Updated: ${note.updated}`);
     if (note.forced) out.push(`Forced: saved over the guardrails (${note.forced})`);
     for (const parent of this._domainNotes([normPath])) {
       out.push(`Domain rule: ${describeLink(parent)}`);
@@ -569,6 +572,8 @@ export class MemoryStore {
       ].join('\n'));
     }
 
+    const previous = existing ? this._load(normPath) : null;
+    const now = nowTimestamp();
     const note = {
       title: cleanTitle,
       subtitle: cleanSubtitle,
@@ -576,8 +581,10 @@ export class MemoryStore {
       related: normRelated,
       status: normalizeStatus(status),
       source: cleanSingleLine(source),
+      created: previous?.created || now,
+      updated: now,
       forced: warnings.join('; '),
-      extra: existing ? this._load(normPath).extra : '',
+      extra: previous ? previous.extra : '',
       body: cleanBody,
     };
     try {
@@ -705,6 +712,7 @@ export class MemoryStore {
     });
     this._ensureRelatedTargetsExist(normPath, nextRelated);
 
+    const now = nowTimestamp();
     const note = {
       ...existing,
       title: nextTitle,
@@ -713,6 +721,8 @@ export class MemoryStore {
       related: nextRelated,
       status: status !== undefined ? normalizeStatus(status) : existing.status,
       source: source !== undefined ? cleanSingleLine(source) : existing.source,
+      created: existing.created || now,
+      updated: now,
       forced: warnings.join('; '),
       body: nextBody,
     };

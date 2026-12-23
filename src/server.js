@@ -108,7 +108,7 @@ export function createMemoryServer(configuredRoot) {
     READ_ONLY,
     {
       title: 'Read a memory note and its relation graph',
-      description: 'Read a note by path: metadata (`title`, `subtitle`, `tags`, `status`, `source`), the rules of its parent domain notes, outgoing `related` links, incoming `Backlinks` (five of each unless `allLinks`), and the full Markdown body (or a 1-based line slice via `from`/`lines`).',
+      description: 'Read a note by path: metadata (`title`, `subtitle`, `tags`, `status`, `source`, `created`, `updated`), the rules of its parent domain notes, outgoing `related` links, incoming `Backlinks` (five of each unless `allLinks`), and the full Markdown body (or a 1-based line slice via `from`/`lines`).',
       inputSchema: {
         path: z.string().describe('Note path relative to root (with or without `.md`), e.g. "ucp/pago/token".'),
         from: z.number().int().min(1).optional().describe('Optional 1-based starting line of the body.'),

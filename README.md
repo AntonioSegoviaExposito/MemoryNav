@@ -91,6 +91,8 @@ tags: [ucp, payment, google-pay]
 related: [ucp/flow/complete]
 status: accepted
 source: "ADR-042"
+created: 2026-12-23T14:35:12Z
+updated: 2026-12-23T15:02:44Z
 ---
 
 Reasons, exceptions, how to verify the rule and ASCII/mermaid flows.
@@ -102,6 +104,8 @@ The subtitle states the rule and where it applies, not the topic, because search
 |----------------|---------|
 | `status` | `accepted`: team decision to respect. `draft`: not validated yet. `superseded`: history, ranked last and never blocks a new note as a duplicate |
 | `source` | Evidence behind the note (ADR, ticket, PR, meeting) |
+| `created` | Set automatically by the server (ISO-8601 UTC) when the note is created; preserved across edits and overwrites |
+| `updated` | Updated automatically by the server (ISO-8601 UTC) on every `memory_write` and `memory_patch` |
 | `forced` | Written by the server when a note was saved with `force: true`, with the reason. Removed once the note complies |
 
 Any other frontmatter field is kept as it is when a note is patched, moved or overwritten.

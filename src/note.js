@@ -2,7 +2,11 @@ import { normalizeNotePath } from './paths.js';
 
 export const STATUSES = ['draft', 'accepted', 'superseded'];
 
-const KNOWN_FIELDS = new Set(['title', 'subtitle', 'tags', 'related', 'status', 'source', 'forced']);
+const KNOWN_FIELDS = new Set(['title', 'subtitle', 'tags', 'related', 'status', 'source', 'created', 'updated', 'forced']);
+
+export function nowTimestamp() {
+  return new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+}
 
 export class NoteFormatError extends Error {
   constructor(message) {
@@ -145,7 +149,7 @@ export function normalizeStatus(value) {
 
 /**
  * Parse strict MemoryNav `.md` note content into
- * `{ title, subtitle, tags, related, status, source, forced, extra, body }`.
+ * `{ title, subtitle, tags, related, status, source, created, updated, forced, extra, body }`.
  */
 export function parseNote(rawMarkdown) {
   if (typeof rawMarkdown !== 'string') {
@@ -193,6 +197,8 @@ export function parseNote(rawMarkdown) {
     related,
     status: normalizeStatus(fields.status),
     source: textField(fields.source),
+    created: textField(fields.created),
+    updated: textField(fields.updated),
     forced: textField(fields.forced),
     extra,
     body: (match[2] ?? '').trim(),
@@ -207,6 +213,8 @@ export function serializeNote({
   related = [],
   status = '',
   source = '',
+  created = '',
+  updated = '',
   forced = '',
   extra = '',
   body,
@@ -228,6 +236,8 @@ export function serializeNote({
   }
   if (status) header.push(`status: ${status}`);
   if (source) header.push(`source: ${JSON.stringify(cleanSingleLine(source))}`);
+  if (created) header.push(`created: ${cleanSingleLine(created)}`);
+  if (updated) header.push(`updated: ${cleanSingleLine(updated)}`);
   if (forced) header.push(`forced: ${JSON.stringify(cleanSingleLine(forced))}`);
   if (extra) header.push(extra);
   header.push('---');

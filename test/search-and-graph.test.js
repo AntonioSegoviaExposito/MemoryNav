@@ -406,3 +406,90 @@ test('self-heals when index.db is corrupted or files change externally on disk',
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('automatically sets and preserves created/updated timestamps across write, patch, overwrite and move', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'memory-nav-ts-'));
+  const store = new MemoryStore(dir);
+  try {
+    createProject(store, 'ucp');
+    store.write({
+      path: 'ucp/target',
+      title: 'Target note',
+      subtitle: 'Linked from another note',
+      tags: ['ucp'],
+      content: 'Target body.',
+    });
+    store.write({
+      path: 'ucp/rule',
+      title: 'Rule with timestamps',
+      subtitle: 'Created and updated are managed by the server',
+      tags: ['ucp'],
+      related: ['ucp/target'],
+      content: 'Initial body.',
+    });
+
+    const isoRe = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
+    const read1 = store.read({ path: 'ucp/rule' });
+    const created1 = read1.match(/^Created: (.+)$/m)?.[1];
+    const updated1 = read1.match(/^Updated: (.+)$/m)?.[1];
+    assert.match(created1 ?? '', isoRe);
+    assert.equal(updated1, created1);
+
+    // Pin an older timestamp on disk to verify preservation without sleeping
+    const ruleFile = join(dir, 'ucp', 'rule.md');
+    const oldCreated = '2025-01-10T08:00:00Z';
+    const oldUpdated = '2025-02-15T09:30:00Z';
+    writeFileSync(
+      ruleFile,
+      readFileSync(ruleFile, 'utf-8')
+        .replace(`created: ${created1}`, `created: ${oldCreated}`)
+        .replace(`updated: ${updated1}`, `updated: ${oldUpdated}`),
+    );
+
+    // Moving a related target rewrites links without altering created/updated
+    store.move({ from: 'ucp/target', to: 'ucp/target-moved' });
+    const afterMove = store.read({ path: 'ucp/rule' });
+    assert.match(afterMove, new RegExp(`Created: ${oldCreated}\\nUpdated: ${oldUpdated}`));
+
+    // Patching preserves created and updates updated
+    store.patch({ path: 'ucp/rule', append: 'Extra detail.' });
+    const afterPatch = store.read({ path: 'ucp/rule' });
+    const updatedAfterPatch = afterPatch.match(/^Updated: (.+)$/m)?.[1];
+    assert.match(afterPatch, new RegExp(`Created: ${oldCreated}`));
+    assert.match(updatedAfterPatch ?? '', isoRe);
+    assert.notEqual(updatedAfterPatch, oldUpdated);
+
+    // Overwriting preserves created and updates updated
+    writeFileSync(ruleFile, readFileSync(ruleFile, 'utf-8').replace(`updated: ${updatedAfterPatch}`, `updated: ${oldUpdated}`));
+    store.write({
+      path: 'ucp/rule',
+      title: 'Rule overwritten',
+      subtitle: 'Keeps original created timestamp',
+      tags: ['ucp'],
+      content: 'Replaced body.',
+      overwrite: true,
+    });
+    const afterOverwrite = store.read({ path: 'ucp/rule' });
+    const updatedAfterOverwrite = afterOverwrite.match(/^Updated: (.+)$/m)?.[1];
+    assert.match(afterOverwrite, new RegExp(`Created: ${oldCreated}`));
+    assert.notEqual(updatedAfterOverwrite, oldUpdated);
+
+    // Legacy valid note without created/updated stays readable and gets timestamps on patch
+    const legacyFile = join(dir, 'ucp', 'legacy.md');
+    writeFileSync(legacyFile, serializeNote({
+      title: 'Legacy note',
+      subtitle: 'Written before timestamps existed',
+      tags: ['ucp'],
+      body: 'Old body.',
+    }));
+    const legacyRead = store.read({ path: 'ucp/legacy' });
+    assert.doesNotMatch(legacyRead, /^Created:/m);
+    store.patch({ path: 'ucp/legacy', append: 'Now tracked.' });
+    const legacyPatched = store.read({ path: 'ucp/legacy' });
+    assert.match(legacyPatched, /^Created: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/m);
+    assert.match(legacyPatched, /^Updated: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/m);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
