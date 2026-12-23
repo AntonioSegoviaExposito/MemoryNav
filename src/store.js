@@ -12,7 +12,7 @@ import {
 } from 'node:fs';
 import { dirname } from 'node:path';
 import { validateNote } from './guardrails.js';
-import { MemoryIndex } from './index.js';
+import { IDENTICAL_CONTENT, MemoryIndex } from './index.js';
 import {
   cleanSingleLine,
   normalizeRelated,
@@ -22,13 +22,18 @@ import {
   serializeNote,
 } from './note.js';
 import {
+  canLink,
+  isUnderSubtree,
   normalizeNotePath,
   normalizeTreePath,
   noteFilePath,
+  projectOf,
   resolveSafePath,
+  SHARED,
 } from './paths.js';
 
 const MAX_LINKS = 5;
+const MAX_SHARED_HITS = 5;
 const MAX_DOMAIN_NOTES = 3;
 const BROWSE_LIMIT = 50;
 
@@ -80,6 +85,11 @@ function isOccupied(target, source) {
   return a.ino !== b.ino || a.dev !== b.dev;
 }
 
+/** "Shared" and "shared" are the same folder on a case-insensitive disk. */
+function isReservedName(project) {
+  return project.toLowerCase() === SHARED;
+}
+
 function statusMark(note) {
   return note.status ? `  status=${note.status}` : '';
 }
@@ -90,6 +100,12 @@ function describeLink(note) {
 
 function describeNote(note) {
   return `${note.path}  ·  ${note.title} — ${note.subtitle}  [${note.tags.join(', ')}]${statusMark(note)}`;
+}
+
+function describeHit(item) {
+  const where = item.matchedIn?.length ? `  (in: ${item.matchedIn.join(', ')})` : '';
+  const quote = item.snippet ? `\n  L${item.line}: ${item.snippet}` : '';
+  return `${describeNote(item)}${where}${quote}`;
 }
 
 /** "3 hits", or "15 of 60 hits  ·  offset=0  ·  next offset=15" when the page is partial. */
@@ -126,6 +142,30 @@ export class MemoryStore {
   _unindexedFileError(path) {
     const reason = this.index.invalidFiles.get(`${path}.md`) ?? 'its name differs in letter case';
     return new Error(`PATH_EXISTS A file that is not indexed as a note already occupies "${path}.md" (${reason}). Nothing was changed. Choose another path, or fix that file on disk.`);
+  }
+
+  _projectList() {
+    const cards = this.index.listProjects().filter(p => p.path !== SHARED);
+    return [
+      'Projects:',
+      ...cards.map(p => `  ${p.path} — ${p.subtitle}`),
+      `  ${SHARED} — rules for every project`,
+    ].join('\n');
+  }
+
+  /** Project of `path`, or an error listing the valid ones. A project exists when it has a card. */
+  _requireProject(path) {
+    const project = projectOf(path);
+    if (project === SHARED || this.index.hasNote(project)) return project;
+    const invalidCard = this.index.invalidFiles.get(`${project}.md`);
+    if (invalidCard) {
+      throw new Error(`The card of project "${project}" is damaged: fix "${project}.md" on disk (${invalidCard}).`);
+    }
+    throw new Error([
+      project ? `UNKNOWN_PROJECT "${project}" has no project card.` : 'PROJECT_REQUIRED "path" must start with a project.',
+      this._projectList(),
+      `If yours is not listed, create its card first: memory_write with path "${project || 'my-project'}" and newProject: true.`,
+    ].join('\n'));
   }
 
   /** Notes named like the parent folders of `paths`, closest first: they hold the rules of the domain. */
@@ -281,18 +321,21 @@ export class MemoryStore {
     offset = 0,
   } = {}) {
     this.index.sync();
-    const prefix = normalizeTreePath(path);
+    const everywhere = path.trim() === '*';
+    const prefix = everywhere ? '' : normalizeTreePath(path);
+    if (!everywhere) this._requireProject(prefix);
     const filterTags = normalizeTags(tags);
-    const res = this.index.search({
-      query,
-      mode,
-      scope,
-      prefix,
-      tags: filterTags,
-      caseSensitive,
-      limit,
-      offset,
-    });
+    const find = (within, page) =>
+      this.index.search({ query, mode, scope, prefix: within, tags: filterTags, caseSensitive, ...page });
+
+    const res = find(prefix, { limit, offset });
+    // Searched apart: in one search, a full match in shared/ would hide partial matches of the project.
+    let shared = null;
+    if (!everywhere && !isUnderSubtree(prefix, SHARED) && offset === 0) {
+      shared = find(SHARED, { limit: MAX_SHARED_HITS });
+      const projectIsPartial = res.total === 0 || res.fallback === 'any-term';
+      if (shared.total === 0 || (shared.fallback === 'any-term' && !projectIsPartial)) shared = null;
+    }
 
     const head = [
       'SEARCH',
@@ -300,10 +343,13 @@ export class MemoryStore {
       `mode=${res.mode}`,
       `scope=${res.scope}`,
     ];
-    if (prefix) head.push(`in=/${prefix}`);
+    head.push(`in=${everywhere ? '*' : `/${prefix}`}`);
     if (filterTags.length) head.push(`tags=[${filterTags.join(', ')}]`);
 
     const lines = [head.join('  ·  ')];
+    if (everywhere && res.total > 0) {
+      lines.push(`Note: each hit applies only to the project that starts its path ("${SHARED}/" applies to all).`);
+    }
 
     if (res.fallback === 'any-term') {
       lines.push('Note: no note has every query term -> showing partial matches, which may be unrelated.');
@@ -311,35 +357,38 @@ export class MemoryStore {
       lines.push('Note: punctuation-only query -> switched to exact substring search.');
     }
     if (res.missing?.length) {
-      lines.push(`Missing terms (in no note): [${res.missing.join(', ')}]`);
+      lines.push(`Missing terms (in no note${prefix ? ` of ${prefix}` : ''}): [${res.missing.join(', ')}]`);
     }
 
-    lines.push('');
+    lines.push('', ...res.items.map(describeHit));
 
     if (res.items.length === 0) {
       if (res.total > 0) {
         lines.push(`No results at offset ${offset}.`);
         return lines.join('\n');
       }
-      const hints = ['No matching notes.'];
+      lines.push(`No matching notes${prefix ? ` in "${prefix}"` : ''}.`);
       if (scope === 'meta') {
-        hints.push('Only title, subtitle, tags and path were searched: drop `scope: "meta"` to include note bodies.');
-      } else if (prefix || filterTags.length) {
-        hints.push('Try removing `path` or `tags` filters, or call memory_browse to inspect the tree.');
+        lines.push('Only title, subtitle, tags and path were searched: drop `scope: "meta"` to include note bodies.');
+      } else if (prefix.includes('/') || filterTags.length) {
+        lines.push(`Try the whole project (\`path: "${projectOf(prefix) || '*'}"\`), remove \`tags\`, or call memory_browse to inspect the tree.`);
       } else if (mode === 'fts') {
-        hints.push('Try broader keywords, `mode: "exact"` for literal symbols, or `mode: "regex"` for patterns.');
+        lines.push(`Its notes may use other words: try synonyms${prefix ? ` or memory_browse with path "${prefix}"` : ''}. Use \`mode: "exact"\` for literal symbols.`);
       }
-      lines.push(...hints);
-      return lines.join('\n');
     }
 
-    for (const item of res.items) {
-      const where = item.matchedIn?.length ? `  (in: ${item.matchedIn.join(', ')})` : '';
-      lines.push(`${describeNote(item)}${where}`);
-      if (item.snippet) lines.push(`  L${item.line}: ${item.snippet}`);
+    if (shared) {
+      const more = shared.total - shared.items.length;
+      lines.push(
+        '',
+        `SHARED  ·  ${pageLabel(shared.items.length, shared.total, 0, 'hit', 'hits')}  ·  rules for every project: if one disagrees with a note of "${projectOf(prefix)}", the project wins`,
+        ...(shared.fallback === 'any-term' ? ['Note: partial matches, which may be unrelated.'] : []),
+        ...shared.items.map(describeHit),
+      );
+      if (more > 0) lines.push(`  … search with path: "${SHARED}" for the other ${more}`);
     }
 
-    const domain = this._domainNotes(res.items.map(i => i.path));
+    const domain = this._domainNotes([...res.items, ...(shared?.items ?? [])].map(i => i.path));
     if (domain.length > 0) {
       lines.push('', ...domain.map(n => `Domain rule: ${describeLink(n)}`));
     }
@@ -360,10 +409,11 @@ export class MemoryStore {
       if (invalidReason) {
         throw new Error(`"${normPath}.md" has invalid frontmatter: ${invalidReason}`);
       }
+      const project = this._requireProject(normPath);
       const leaf = normPath.split('/').pop();
       let suggestionText = '';
       try {
-        const sug = this.index.search({ query: leaf, mode: 'fts', scope: 'meta', limit: 3 });
+        const sug = this.index.search({ query: leaf, mode: 'fts', scope: 'meta', prefix: project, limit: 3 });
         if (sug.items.length > 0) {
           suggestionText = `\nClosest notes:\n${sug.items.map(s => `  - ${describeLink(s)}`).join('\n')}`;
         }
@@ -404,7 +454,17 @@ export class MemoryStore {
       const target = this.index.getNote(rel);
       return `  -> ${target ? describeLink(target) : `${rel}  ·  (missing)`}`;
     }));
-    addLinks('Backlinks', this.index.getBacklinks(normPath).map(b => `  <- ${describeLink(b)}`));
+    const backlinks = this.index.getBacklinks(normPath);
+    if (projectOf(normPath) === SHARED && !allLinks) {
+      // The rules of the projects using a shared note must not leak into each other.
+      const uses = new Map();
+      for (const { path: from } of backlinks) uses.set(projectOf(from), (uses.get(projectOf(from)) ?? 0) + 1);
+      if (uses.size > 0) {
+        out.push(`Used by: ${[...uses].map(([name, count]) => `${name} (${count})`).join(', ')}  (pass allLinks: true to list the notes)`);
+      }
+    } else {
+      addLinks('Backlinks', backlinks.map(b => `  <- ${describeLink(b)}`));
+    }
 
     out.push('');
 
@@ -431,6 +491,9 @@ export class MemoryStore {
       if (!this.index.hasNote(target)) {
         throw new Error(`Related note "${target}" does not exist. Verify the path with memory_search or create "${target}" first.`);
       }
+      if (!canLink(selfPath, target)) {
+        throw new Error(`Related note "${target}" belongs to another project. "${selfPath}" can only link notes of "${projectOf(selfPath)}" or "${SHARED}".`);
+      }
     }
   }
 
@@ -445,6 +508,7 @@ export class MemoryStore {
     content,
     overwrite = false,
     confirmDistinct = false,
+    newProject = false,
     force = false,
   } = {}) {
     this.index.sync();
@@ -455,6 +519,18 @@ export class MemoryStore {
     }
     if (!existing && existsSync(noteFilePath(this.rootDir, normPath))) {
       throw this._unindexedFileError(normPath);
+    }
+    const project = projectOf(normPath);
+    if (normPath !== project) {
+      this._requireProject(normPath);
+    } else if (project !== SHARED && isReservedName(project)) {
+      throw new Error(`"${project}" is reserved: rules for every project go in "${SHARED}/".`);
+    } else if (!existing && project !== SHARED && !newProject) {
+      throw new Error([
+        `NEW_PROJECT "${project}" was NOT saved: a note at the root is the card of a project.`,
+        this._projectList(),
+        `Save your note inside one of them ("<project>/${project}"), or pass newProject: true if "${project}" really is a new project.`,
+      ].join('\n'));
     }
 
     const cleanTitle = cleanSingleLine(title);
@@ -474,9 +550,16 @@ export class MemoryStore {
     });
     this._ensureRelatedTargetsExist(normPath, normRelated);
 
-    const similar = existing
-      ? []
-      : this.index.findSimilar({ path: normPath, title: cleanTitle, tags: normTags, body: cleanBody });
+    const similar = [];
+    if (!existing) {
+      const candidate = { path: normPath, title: cleanTitle, tags: normTags, body: cleanBody };
+      similar.push(...this.index.findSimilar({ ...candidate, prefix: project }));
+      if (project !== SHARED) {
+        // A project may override a shared rule under the same title: only a plain copy is a duplicate.
+        similar.push(...this.index.findSimilar({ ...candidate, prefix: SHARED })
+          .map(s => (s.duplicate === IDENTICAL_CONTENT ? s : { ...s, duplicate: undefined })));
+      }
+    }
     const duplicates = similar.filter(s => s.duplicate);
     if (duplicates.length > 0 && !confirmDistinct) {
       throw new Error([
@@ -654,6 +737,9 @@ export class MemoryStore {
 
     const hasNote = this.index.hasNote(src);
     const hasFolder = directoryExists(this.rootDir, src);
+    const fromRoot = src === projectOf(src);
+    const toRoot = dst === projectOf(dst);
+    if (fromRoot && toRoot && hasNote) return this._renameProject(src, dst, hasFolder);
 
     let resolvedKind = kind;
     if (kind === 'auto') {
@@ -670,7 +756,17 @@ export class MemoryStore {
       throw new Error(`Folder "${src}" does not exist.`);
     }
 
+    if (resolvedKind === 'note' && toRoot) {
+      throw new Error(`"${dst}" would be the card of a project. Create it with memory_write and newProject: true, or move the note inside a project.`);
+    }
+    if (resolvedKind === 'note' && fromRoot && hasFolder) {
+      throw new Error(`"${src}" is the card of a project with notes. Move the folder first (kind: "folder"), or rename the whole project to another root name.`);
+    }
+    this._requireProject(dst);
+
     if (resolvedKind === 'note') {
+      const pathMap = new Map([[src, dst]]);
+      this._ensureLinksStayInside(pathMap);
       const srcFile = noteFilePath(this.rootDir, src);
       const dstFile = noteFilePath(this.rootDir, dst);
       if (isOccupied(dstFile, srcFile)) {
@@ -684,7 +780,7 @@ export class MemoryStore {
       pruneEmptyParents(this.rootDir, dirname(src));
 
       this.index.sync();
-      const rewritten = this._rewriteLinks(new Map([[src, dst]]));
+      const rewritten = this._rewriteLinks(pathMap);
       const extra = rewritten > 0 ? `  ·  updated ${rewritten} backlink note(s)` : '';
       return `MOVED NOTE ${src} -> ${dst}${extra}`;
     }
@@ -706,6 +802,7 @@ export class MemoryStore {
     for (const n of folderNotes) {
       pathMap.set(n.path, `${dst}${n.path.slice(src.length)}`);
     }
+    this._ensureLinksStayInside(pathMap);
 
     mkdirSync(dirname(dstDir), { recursive: true });
     renameSync(srcDir, dstDir);
@@ -715,6 +812,38 @@ export class MemoryStore {
     const rewritten = this._rewriteLinks(pathMap);
     const extra = rewritten > 0 ? `  ·  updated ${rewritten} related note(s)` : '';
     return `MOVED FOLDER ${src}/ -> ${dst}/  ·  ${folderNotes.length} note(s)${extra}`;
+  }
+
+  /** A project is its card plus its folder: both are renamed together. */
+  _renameProject(src, dst, hasFolder) {
+    if (isReservedName(src) || isReservedName(dst)) {
+      throw new Error(`"${SHARED}" is reserved for rules of every project and cannot be renamed or replaced.`);
+    }
+    const card = [noteFilePath(this.rootDir, src), noteFilePath(this.rootDir, dst)];
+    const folder = [resolveSafePath(this.rootDir, src), resolveSafePath(this.rootDir, dst)];
+    if (isOccupied(card[1], card[0]) || (existsSync(folder[1]) && (!hasFolder || isOccupied(folder[1], folder[0])))) {
+      throw new Error(`"${dst}" is already taken on disk by a project, folder or file. Nothing was moved. To merge into an existing project, move the folders of "${src}" one by one.`);
+    }
+
+    const pathMap = new Map(this.index.listNotes({ prefix: src }).map(n => [n.path, `${dst}${n.path.slice(src.length)}`]));
+    if (hasFolder) renameSync(folder[0], folder[1]);
+    renameSync(card[0], card[1]);
+
+    this.index.sync();
+    this._rewriteLinks(pathMap);
+    return `MOVED PROJECT ${src} -> ${dst}  ·  ${pathMap.size} note(s)`;
+  }
+
+  /** Reject a move that would leave `related` links between two projects. */
+  _ensureLinksStayInside(pathMap) {
+    const after = path => pathMap.get(path) ?? path;
+    const crossing = this.index.listNotes().flatMap(n => n.related
+      .filter(rel => (pathMap.has(n.path) || pathMap.has(rel)) && !canLink(after(n.path), after(rel)))
+      .map(rel => `  ${n.path} -> ${rel}`));
+    if (crossing.length === 0) return;
+    const shown = crossing.slice(0, MAX_LINKS);
+    if (shown.length < crossing.length) shown.push(`  … and ${crossing.length - shown.length} more`);
+    throw new Error(`CROSS_PROJECT_LINKS Nothing was moved: these links would join two projects.\n${shown.join('\n')}\nRemove them from \`related\` with memory_patch and retry.`);
   }
 
   _rewriteLinks(pathMap) {
@@ -741,6 +870,13 @@ export class MemoryStore {
         throw new Error(`"${normPath}" is a folder, not a note. Delete individual notes inside "${normPath}".`);
       }
       throw new Error(`Note "${normPath}" does not exist.`);
+    }
+    if (normPath !== SHARED && normPath === projectOf(normPath)) {
+      const inside = this.index.listNotes({ prefix: normPath }).length - 1;
+      const unindexed = [...this.index.invalidFiles.keys()].filter(file => file.startsWith(`${normPath}/`)).length;
+      if (inside + unindexed > 0) {
+        throw new Error(`"${normPath}" is the card of a project with ${inside} note(s) and ${unindexed} unindexed file(s). Delete or move them first.`);
+      }
     }
 
     const backlinks = this.index.getBacklinks(normPath);

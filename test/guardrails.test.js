@@ -12,6 +12,7 @@ function withTempStore(fn) {
   const dir = mkdtempSync(join(tmpdir(), 'memory-nav-guard-'));
   const store = new MemoryStore(dir);
   try {
+    store.write({ path: 'ucp', title: 'UCP', subtitle: 'Proyecto de prueba', tags: ['proyecto'], content: 'Alcance.', newProject: true });
     return fn(store, dir);
   } finally {
     store.close();

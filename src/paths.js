@@ -3,6 +3,9 @@ import { resolve, sep } from 'node:path';
 
 export const INDEX_DIR = '.memory-nav';
 
+/** Reserved project whose notes apply to every other project. */
+export const SHARED = 'shared';
+
 const FORBIDDEN_CHARS = /[\x00-\x1f\x7f<>:"|?*#[\]{},]/;
 
 function splitAndValidate(raw, { allowEmpty = false, stripMd = false } = {}) {
@@ -51,6 +54,17 @@ export function normalizeNotePath(raw) {
 /** Canonical tree/folder path (`""` for root), e.g. `"ucp/pago"`. */
 export function normalizeTreePath(raw) {
   return splitAndValidate(raw, { allowEmpty: true, stripMd: true });
+}
+
+/** First path segment: every note belongs to exactly one project. `"ucp"` itself is the project card. */
+export function projectOf(notePath) {
+  return notePath.split('/', 1)[0];
+}
+
+/** Notes may link inside their own project and to shared rules, never to another project. */
+export function canLink(fromPath, toPath) {
+  const target = projectOf(toPath);
+  return target === SHARED || target === projectOf(fromPath);
 }
 
 /** True when `notePath` equals `prefix` or sits inside `prefix/...`. */

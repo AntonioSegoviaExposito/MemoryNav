@@ -6,6 +6,7 @@ import { INDEX_DIR, isUnderSubtree, normalizeNotePath, normalizeTreePath, resolv
 import { ftsQuery, locateTerm, parseTerms, termsIn, titleStems } from './terms.js';
 
 const SCHEMA_VERSION = 2;
+const SQLITE_BUSY = 5;
 
 // bm25 weights: path, path_tokens, title, subtitle, tags, body.
 const FTS_WEIGHTS = '0.0, 4.0, 12.0, 6.0, 10.0, 1.0';
@@ -13,6 +14,24 @@ const FTS_WEIGHTS = '0.0, 4.0, 12.0, 6.0, 10.0, 1.0';
 const FIELD_PRIORITY = { title: 40, tags: 30, subtitle: 20, path: 10, body: 1 };
 const MAX_SIMILAR = 3;
 const DUPLICATE_TITLE_OVERLAP = 0.6;
+export const IDENTICAL_CONTENT = 'identical content';
+
+function isBusy(err) {
+  return (err.errcode & 0xff) === SQLITE_BUSY;
+}
+
+/** While another process opens the same new index, this switch fails at once instead of honoring busy_timeout. */
+function enableWal(db) {
+  for (let attemptsLeft = 100; ; attemptsLeft--) {
+    try {
+      db.exec('PRAGMA journal_mode = WAL');
+      return;
+    } catch (err) {
+      if (!isBusy(err) || attemptsLeft === 0) throw err;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+    }
+  }
+}
 
 function escapeLike(str) {
   return str.replace(/[\\%_]/g, '\\$&');
@@ -107,8 +126,10 @@ export class MemoryIndex {
     mkdirSync(this.indexDir, { recursive: true });
     try {
       this._initDb();
-    } catch {
+    } catch (err) {
       this.close();
+      // Locked by another process, not damaged: deleting it would break that process too.
+      if (isBusy(err)) throw err;
       rmSync(this.dbPath, { force: true });
       rmSync(`${this.dbPath}-wal`, { force: true });
       rmSync(`${this.dbPath}-shm`, { force: true });
@@ -119,25 +140,28 @@ export class MemoryIndex {
 
   _initDb() {
     const db = new DatabaseSync(this.dbPath);
-    db.exec(`
-      PRAGMA journal_mode = WAL;
-      PRAGMA synchronous = NORMAL;
-      PRAGMA busy_timeout = 5000;
-    `);
+    this.db = db;
+    db.exec('PRAGMA busy_timeout = 5000; PRAGMA synchronous = NORMAL;');
+    enableWal(db);
 
-    const versionRow = db.prepare('PRAGMA user_version').get();
-    if ((versionRow?.user_version ?? 0) !== SCHEMA_VERSION) {
-      db.exec(`
-        DROP TABLE IF EXISTS notes_fts;
-        DROP TABLE IF EXISTS note_tags;
-        DROP TABLE IF EXISTS note_links;
-        DROP TABLE IF EXISTS notes;
-      `);
-      db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
+    const isCurrent = () => db.prepare('PRAGMA user_version').get().user_version === SCHEMA_VERSION;
+    if (!isCurrent()) {
+      this._tx(() => {
+        // Another process may have created it while this one waited.
+        if (!isCurrent()) this._createSchema();
+      });
     }
+    this._prepareStatements();
+  }
 
-    db.exec(`
-      CREATE TABLE IF NOT EXISTS notes (
+  _createSchema() {
+    this.db.exec(`
+      DROP TABLE IF EXISTS notes_fts;
+      DROP TABLE IF EXISTS note_tags;
+      DROP TABLE IF EXISTS note_links;
+      DROP TABLE IF EXISTS notes;
+
+      CREATE TABLE notes (
         path TEXT PRIMARY KEY,
         title TEXT NOT NULL,
         subtitle TEXT NOT NULL,
@@ -150,21 +174,21 @@ export class MemoryIndex {
         size INTEGER NOT NULL
       );
 
-      CREATE TABLE IF NOT EXISTS note_tags (
+      CREATE TABLE note_tags (
         path TEXT NOT NULL,
         tag TEXT NOT NULL,
         PRIMARY KEY (path, tag)
       );
-      CREATE INDEX IF NOT EXISTS idx_note_tags_tag ON note_tags(tag);
+      CREATE INDEX idx_note_tags_tag ON note_tags(tag);
 
-      CREATE TABLE IF NOT EXISTS note_links (
+      CREATE TABLE note_links (
         from_path TEXT NOT NULL,
         to_path TEXT NOT NULL,
         PRIMARY KEY (from_path, to_path)
       );
-      CREATE INDEX IF NOT EXISTS idx_note_links_to ON note_links(to_path);
+      CREATE INDEX idx_note_links_to ON note_links(to_path);
 
-      CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
+      CREATE VIRTUAL TABLE notes_fts USING fts5(
         path UNINDEXED,
         path_tokens,
         title,
@@ -173,9 +197,13 @@ export class MemoryIndex {
         body,
         tokenize="unicode61 remove_diacritics 2"
       );
-    `);
 
-    this.db = db;
+      PRAGMA user_version = ${SCHEMA_VERSION};
+    `);
+  }
+
+  _prepareStatements() {
+    const { db } = this;
     this.stmts = {
       allMeta: db.prepare('SELECT path, mtime_ms, size FROM notes'),
       selectRowid: db.prepare('SELECT rowid FROM notes WHERE path = ?'),
@@ -428,6 +456,16 @@ export class MemoryIndex {
     return db.prepare(sql).all(...params).map(r => ({ ...toMeta(r), related: JSON.parse(r.related_json) }));
   }
 
+  /** Cards of every project: the notes at the root of the tree. */
+  listProjects() {
+    return this.open().prepare(`
+      SELECT path, title, subtitle, tags_json, status
+      FROM notes
+      WHERE path NOT LIKE '%/%'
+      ORDER BY path
+    `).all().map(toMeta);
+  }
+
   /** List tags with occurrence counts (optionally scoped to `prefix`). */
   listTags({ prefix = '', limit = 30 } = {}) {
     const db = this.open();
@@ -634,18 +672,19 @@ export class MemoryIndex {
   }
 
   /**
-   * Existing notes close to a new one, at most three. `duplicate` says why a note should block the
+   * Notes under `prefix` close to a new one, at most three. `duplicate` says why a note should block the
    * creation; without it the note is only a merge or link suggestion. Superseded notes never block.
    */
-  findSimilar({ path, title, tags, body }) {
+  findSimilar({ path, title, tags, body, prefix }) {
     this.open();
+    const { clauses, params } = noteFilters({ prefix });
     const found = this.db.prepare(`
-      SELECT path, title, subtitle, tags_json, status
-      FROM notes
-      WHERE char_count = ? AND body = ? AND path <> ? AND status IS NOT 'superseded'
-      ORDER BY path
+      SELECT n.path, n.title, n.subtitle, n.tags_json, n.status
+      FROM notes n
+      WHERE n.char_count = ? AND n.body = ? AND n.path <> ? AND n.status IS NOT 'superseded' AND ${clauses.join(' AND ')}
+      ORDER BY n.path
       LIMIT ?
-    `).all(body.length, body, path, MAX_SIMILAR).map(r => ({ ...toMeta(r), duplicate: 'identical content' }));
+    `).all(body.length, body, path, ...params, MAX_SIMILAR).map(r => ({ ...toMeta(r), duplicate: IDENTICAL_CONTENT }));
 
     const terms = parseTerms(`${title} ${tags.join(' ')}`).slice(0, 12);
     if (terms.length === 0) return found;
@@ -654,7 +693,7 @@ export class MemoryIndex {
     const stems = titleStems(title);
     const related = [];
     const { match } = ftsQuery(terms, 'OR');
-    for (const row of this._ftsRows({ match, scope: 'meta', prefix: '', tags: [], limit: 20 })) {
+    for (const row of this._ftsRows({ match, scope: 'meta', prefix, tags: [], limit: 20 })) {
       if (known.has(row.path)) continue;
       const note = toMeta(row);
       const sharedTags = note.tags.filter(t => tags.includes(t)).length;

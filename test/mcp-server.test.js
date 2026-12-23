@@ -46,6 +46,12 @@ test('MCP server exposes all 7 tools and executes full workflow over protocol', 
         assert.equal(t.annotations.destructiveHint, true, t.name);
       }
 
+      const card = await client.callTool({
+        name: 'memory_write',
+        arguments: { path: 'api', title: 'API', subtitle: 'Public API', tags: ['project'], content: 'Scope.', newProject: true },
+      });
+      assert.match(card.content[0].text, /CREATED api/);
+
       // Guardrail rejection returns isError: true with ERR prefix
       const badWrite = await client.callTool({
         name: 'memory_write',
@@ -77,10 +83,16 @@ test('MCP server exposes all 7 tools and executes full workflow over protocol', 
       // Search finds it by metadata
       const found = await client.callTool({
         name: 'memory_search',
-        arguments: { query: 'cancellation' },
+        arguments: { query: 'cancellation', path: 'api' },
       });
       assert.ok(!found.isError);
       assert.match(found.content[0].text, /api\/orders  ·  Orders cancellation contract/);
+
+      // The schema itself asks for the project and says how to find it
+      assert.ok(tools.find(t => t.name === 'memory_search').inputSchema.required.includes('path'));
+      const unscoped = await client.callTool({ name: 'memory_search', arguments: { query: 'cancellation' } });
+      assert.equal(unscoped.isError, true);
+      assert.match(unscoped.content[0].text, /`path` is required: call memory_browse/);
 
       // Read returns full note
       const readRes = await client.callTool({

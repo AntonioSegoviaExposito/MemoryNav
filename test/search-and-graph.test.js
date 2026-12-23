@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { promisify } from 'node:util';
 import { serializeNote } from '../src/note.js';
 import { MemoryStore } from '../src/store.js';
 
@@ -11,10 +13,15 @@ function hitPaths(output) {
   return [...output.matchAll(/^(\S+)  ·  .*\(in: /gm)].map(m => m[1]);
 }
 
+function createProject(store, path) {
+  store.write({ path, title: path, subtitle: 'Proyecto de prueba', tags: ['proyecto'], content: `Alcance ${path}.`, newProject: true });
+}
+
 function withSeededStore(fn) {
   const dir = mkdtempSync(join(tmpdir(), 'memory-nav-search-'));
   const store = new MemoryStore(dir);
   try {
+    for (const project of ['ucp', 'a_b', 'axb']) createProject(store, project);
     store.write({
       path: 'ucp/flujo/complete',
       title: 'Completar sesión de checkout',
@@ -67,26 +74,26 @@ function withSeededStore(fn) {
 test('FTS search covers every field, ranks metadata first and normalizes accents', () => {
   withSeededStore(store => {
     // 1. Tag and title hits, without quoting bodies that add nothing
-    const metaHits = store.search({ query: 'payment' });
+    const metaHits = store.search({ query: 'payment', path: 'ucp' });
     assert.match(metaHits, /mode=fts  ·  scope=all/);
     assert.deepEqual(hitPaths(metaHits).sort(), ['ucp/pago', 'ucp/pago/token']);
     assert.doesNotMatch(metaHits, /L1:/);
 
     // 2. Accent-insensitive FTS ("configuracion" matches "Configuración" in subtitle)
-    const accentHits = store.search({ query: 'configuracion' });
+    const accentHits = store.search({ query: 'configuracion', path: 'ucp' });
     assert.match(accentHits, /ucp\/pago\/token/);
 
     // 3. A rule written only in a body is found and quoted next to the metadata hits
-    const googlePay = store.search({ query: 'Google Pay' });
+    const googlePay = store.search({ query: 'Google Pay', path: 'ucp' });
     assert.deepEqual(hitPaths(googlePay), ['ucp/pago/token', 'ucp/pago']);
     assert.match(googlePay, /L1: Actualmente solo se soporta Google Pay en Estados Unidos\./);
-    assert.match(store.search({ query: 'estados', scope: 'meta' }), /0 hits/);
+    assert.match(store.search({ query: 'estados', scope: 'meta', path: 'ucp' }), /0 hits/);
 
     // 4. FTS reserved operators ("not and near") & punctuation-only ("#authorize") never crash
-    const reservedRes = store.search({ query: 'not and near' });
+    const reservedRes = store.search({ query: 'not and near', path: 'ucp' });
     assert.match(reservedRes, /SEARCH/);
 
-    const punctRes = store.search({ query: '#authorize' });
+    const punctRes = store.search({ query: '#authorize', path: 'ucp' });
     assert.match(punctRes, /ucp\/pago\/token/);
 
     // 5. SQL LIKE underscore escaping: searching inside path "a_b" must NOT match "axb"
@@ -99,45 +106,45 @@ test('FTS search covers every field, ranks metadata first and normalizes accents
 test('irrelevant notes, filler words and plurals do not hide or fake hits', () => {
   withSeededStore(store => {
     store.write({
-      path: 'ops/dashboard',
+      path: 'ucp/ops/dashboard',
       title: 'Panel de ventas',
       subtitle: 'Seguimiento diario',
       tags: ['operaciones'],
       content: 'Evolución de las ventas por tienda.',
     });
-    assert.deepEqual(hitPaths(store.search({ query: 'PAN' })), ['ucp/pago/token', 'ops/dashboard']);
+    assert.deepEqual(hitPaths(store.search({ query: 'PAN', path: 'ucp' })), ['ucp/pago/token', 'ucp/ops/dashboard']);
 
     assert.deepEqual(
-      hitPaths(store.search({ query: 'pagos' })).sort(),
+      hitPaths(store.search({ query: 'pagos', path: 'ucp' })).sort(),
       ['ucp/flujo/complete', 'ucp/pago', 'ucp/pago/token'],
     );
-    assert.deepEqual(hitPaths(store.search({ query: 'validaciones' })).sort(), ['ucp/flujo/complete', 'ucp/pago/token']);
+    assert.deepEqual(hitPaths(store.search({ query: 'validaciones', path: 'ucp' })).sort(), ['ucp/flujo/complete', 'ucp/pago/token']);
 
-    const unknown = store.search({ query: 'crear un servicio de reembolsos' });
+    const unknown = store.search({ query: 'crear un servicio de reembolsos', path: '*' });
     assert.match(unknown, /0 hits/);
     assert.match(unknown, /Missing terms \(in no note\): \[crear, servicio, reembolsos\]/);
 
-    const partial = store.search({ query: 'reembolsos de la sesión' });
+    const partial = store.search({ query: 'reembolsos de la sesión', path: 'ucp' });
     assert.deepEqual(hitPaths(partial), ['ucp/flujo/complete']);
     assert.match(partial, /partial matches/);
-    assert.match(partial, /Missing terms \(in no note\): \[reembolsos\]/);
+    assert.match(partial, /Missing terms \(in no note of ucp\): \[reembolsos\]/);
 
     // Only filler words: still searched instead of failing
-    assert.match(store.search({ query: 'de la' }), /SEARCH/);
+    assert.match(store.search({ query: 'de la', path: 'ucp' }), /SEARCH/);
   });
 });
 
 test('hits and reads show the parent domain note', () => {
   withSeededStore(store => {
-    const hit = store.search({ query: 'credenciales' });
+    const hit = store.search({ query: 'credenciales', path: 'ucp' });
     assert.deepEqual(hitPaths(hit), ['ucp/pago/token']);
     assert.match(hit, /Domain rule: ucp\/pago  ·  Resumen del dominio de pago/);
     assert.match(store.read({ path: 'ucp/pago/token' }), /Domain rule: ucp\/pago  ·  /);
 
     // Not repeated when the domain note is already a hit, nor when it no longer applies
-    assert.doesNotMatch(store.search({ query: 'payment' }), /Domain rule:/);
+    assert.doesNotMatch(store.search({ query: 'payment', path: 'ucp' }), /Domain rule: ucp\/pago/);
     store.patch({ path: 'ucp/pago', status: 'superseded' });
-    assert.doesNotMatch(store.search({ query: 'credenciales' }), /Domain rule:/);
+    assert.doesNotMatch(store.search({ query: 'credenciales', path: 'ucp' }), /Domain rule: ucp\/pago/);
   });
 });
 
@@ -145,7 +152,7 @@ test('superseded notes rank last and are marked in every mode', () => {
   withSeededStore(store => {
     store.patch({ path: 'ucp/pago/token', status: 'superseded', source: 'ADR-042' });
     for (const args of [{ query: 'Google Pay' }, { query: 'Google Pay', mode: 'exact' }, { query: 'google.pay', mode: 'regex' }]) {
-      const out = store.search(args);
+      const out = store.search({ ...args, path: 'ucp' });
       assert.deepEqual(hitPaths(out), ['ucp/pago', 'ucp/pago/token'], JSON.stringify(args));
       assert.match(out, /ucp\/pago\/token .*status=superseded/);
     }
@@ -165,12 +172,12 @@ test('writes and moves never replace a file by accident', () => {
 
     // File that is not a valid note: rejected even with overwrite, both as write and as move target
     const legacy = '# Documento previo\nContenido anterior.';
-    writeFileSync(join(dir, 'legado.md'), legacy);
+    writeFileSync(join(dir, 'ucp/legado.md'), legacy);
     for (const overwrite of [false, true]) {
-      assert.throws(() => store.write({ ...note, path: 'legado', overwrite }), /PATH_EXISTS.*not indexed.*Missing YAML/);
-      assert.throws(() => store.move({ from: 'a_b/nota', to: 'legado', overwrite }), /PATH_EXISTS.*not indexed/);
+      assert.throws(() => store.write({ ...note, path: 'ucp/legado', overwrite }), /PATH_EXISTS.*not indexed.*Missing YAML/);
+      assert.throws(() => store.move({ from: 'a_b/nota', to: 'ucp/legado', overwrite }), /PATH_EXISTS.*not indexed/);
     }
-    assert.equal(read('legado.md'), legacy);
+    assert.equal(read('ucp/legado.md'), legacy);
     assert.equal(existsSync(join(dir, 'a_b/nota.md')), true);
 
     // Explicit overwrite replaces the note and keeps foreign metadata
@@ -187,8 +194,9 @@ test('writes and moves never replace a file by accident', () => {
 
 test('duplicates are reported before saving', () => {
   withSeededStore((store, dir) => {
+    createProject(store, 'dominio');
     const rule = {
-      path: 'dominio/limite',
+      path: 'dominio/pagos/limite',
       title: 'Límite de reembolso',
       subtitle: 'La web admite reembolsos hasta 30 días',
       tags: ['pagos', 'reembolso'],
@@ -198,40 +206,41 @@ test('duplicates are reported before saving', () => {
 
     // Same content under another title and folder
     assert.throws(
-      () => store.write({ ...rule, path: 'otro/sitio', title: 'Ventana temporal', tags: ['varios'] }),
-      /POSSIBLE_DUPLICATE "otro\/sitio" was NOT saved.*\n  - dominio\/limite .*\(identical content\)/,
+      () => store.write({ ...rule, path: 'dominio/aparte/sitio', title: 'Ventana temporal', tags: ['varios'] }),
+      /POSSIBLE_DUPLICATE "dominio\/aparte\/sitio" was NOT saved.*\n  - dominio\/pagos\/limite .*\(identical content\)/,
     );
     // Contradicting rule under the same title, singular or plural
-    const contradiction = { ...rule, path: 'dominio/otro', title: 'Límites de reembolsos', content: 'Solo hasta 14 días.' };
-    assert.throws(() => store.write(contradiction), /dominio\/limite .*\(near-identical title\)/);
-    assert.equal(existsSync(join(dir, 'dominio/otro.md')), false);
-    assert.equal(existsSync(join(dir, 'otro')), false);
+    const contradiction = { ...rule, path: 'dominio/pagos/otro', title: 'Límites de reembolsos', content: 'Solo hasta 14 días.' };
+    assert.throws(() => store.write(contradiction), /dominio\/pagos\/limite .*\(near-identical title\)/);
+    assert.equal(existsSync(join(dir, 'dominio/pagos/otro.md')), false);
+    assert.equal(existsSync(join(dir, 'dominio/aparte')), false);
 
     // Same generic title in unrelated folders is fine, and so is replacing a superseded rule
-    store.write({ ...rule, path: 'envios/limite', tags: ['envios'], content: 'Límite de peso por paquete.' });
-    assert.match(store.write({ ...contradiction, confirmDistinct: true }), /CREATED dominio\/otro/);
-    store.remove({ path: 'dominio/otro' });
-    store.patch({ path: 'dominio/limite', status: 'superseded' });
-    assert.match(store.write(contradiction), /CREATED dominio\/otro/);
+    store.write({ ...rule, path: 'dominio/envios/limite', tags: ['envios'], content: 'Límite de peso por paquete.' });
+    assert.match(store.write({ ...contradiction, confirmDistinct: true }), /CREATED dominio\/pagos\/otro/);
+    store.remove({ path: 'dominio/pagos/otro' });
+    store.patch({ path: 'dominio/pagos/limite', status: 'superseded' });
+    assert.match(store.write(contradiction), /CREATED dominio\/pagos\/otro/);
   });
 });
 
 test('responses stay bounded and say what they leave out', () => {
   withSeededStore((store, dir) => {
-    store.write({ path: 'hub', title: 'Regla común', subtitle: 'Alcance', tags: ['central'], content: 'Una línea.' });
+    store.write({ path: 'ucp/hub', title: 'Regla común', subtitle: 'Alcance', tags: ['central'], content: 'Una línea.' });
     for (let i = 1; i <= 60; i++) {
-      writeFileSync(join(dir, `lector-${i}.md`), serializeNote({
-        title: `Consumidor ${i}`, subtitle: 'Integración', tags: ['lector'], related: ['hub'], body: `Texto ${i}.`,
+      writeFileSync(join(dir, `ucp/lector-${i}.md`), serializeNote({
+        title: `Consumidor ${i}`, subtitle: 'Integración', tags: ['lector'], related: ['ucp/hub'], body: `Texto ${i}.`,
       }));
     }
 
-    const read = store.read({ path: 'hub', lines: 1 });
+    const read = store.read({ path: 'ucp/hub', lines: 1 });
     assert.equal(read.match(/  <- /g).length, 5);
     assert.match(read, /… and 55 more \(pass allLinks: true/);
-    assert.equal(store.read({ path: 'hub', allLinks: true }).match(/  <- /g).length, 60);
+    assert.equal(store.read({ path: 'ucp/hub', allLinks: true }).match(/  <- /g).length, 60);
 
     // Paging visits every note exactly once, in each mode
-    for (const args of [{ tags: ['lector'] }, { query: 'consumidor' }, { query: 'Consumidor', mode: 'exact' }]) {
+    for (const filter of [{ tags: ['lector'] }, { query: 'consumidor' }, { query: 'Consumidor', mode: 'exact' }]) {
+      const args = { ...filter, path: 'ucp' };
       const first = store.search({ ...args, limit: 40 });
       assert.match(first, /40 of 60 hits  ·  offset=0  ·  next offset=40/);
       const second = store.search({ ...args, limit: 40, offset: 40 });
@@ -240,9 +249,10 @@ test('responses stay bounded and say what they leave out', () => {
       assert.match(store.search({ ...args, offset: 60 }), /No results at offset 60\./);
     }
 
-    const tree = store.browse();
-    assert.match(tree, /50 of 64 entries  ·  offset=0  ·  next offset=50/);
-    assert.match(store.browse({ offset: 50 }), /14 of 64 entries  ·  offset=50\n/);
+    // The project card, two folders, two notes and the 60 readers
+    const tree = store.browse({ path: 'ucp' });
+    assert.match(tree, /50 of 65 entries  ·  offset=0  ·  next offset=50/);
+    assert.match(store.browse({ path: 'ucp', offset: 50 }), /15 of 65 entries  ·  offset=50\n/);
   });
 });
 
@@ -265,24 +275,24 @@ test('patch, move and delete keep unknown frontmatter of every rewritten note', 
 
 test('exact and regex search modes + edge cases', () => {
   withSeededStore(store => {
-    const exactHit = store.search({ query: 'PaymentAdapter#authorize', mode: 'exact' });
+    const exactHit = store.search({ query: 'PaymentAdapter#authorize', mode: 'exact', path: 'ucp' });
     assert.match(exactHit, /1 hit  ·  mode=exact/);
     assert.match(exactHit, /ucp\/pago\/token/);
 
-    const caseMiss = store.search({ query: 'paymentadapter#authorize', mode: 'exact', caseSensitive: true });
+    const caseMiss = store.search({ query: 'paymentadapter#authorize', mode: 'exact', caseSensitive: true, path: 'ucp' });
     assert.match(caseMiss, /0 hits/);
 
-    const regexHit = store.search({ query: 'CHECKOUTCA-\\d+', mode: 'regex' });
+    const regexHit = store.search({ query: 'CHECKOUTCA-\\d+', mode: 'regex', path: 'ucp' });
     assert.match(regexHit, /1 hit  ·  mode=regex/);
     assert.match(regexHit, /ucp\/flujo\/complete/);
     assert.match(regexHit, /L2: .*CHECKOUTCA-13989/);
 
     // Zero-length regex must not hang
-    const zeroLen = store.search({ query: '^', mode: 'regex', limit: 2 });
-    assert.match(zeroLen, /2 of 5 hits/);
+    const zeroLen = store.search({ query: '^', mode: 'regex', limit: 2, path: '*' });
+    assert.match(zeroLen, /2 of 8 hits/);
 
     // Invalid regex throws clean error
-    assert.throws(() => store.search({ query: '[unclosed', mode: 'regex' }), /Invalid regular expression/);
+    assert.throws(() => store.search({ query: '[unclosed', mode: 'regex', path: 'ucp' }), /Invalid regular expression/);
   });
 });
 
@@ -345,10 +355,32 @@ test('browse handles coexisting note+folder names, duplicate hints, patch, move 
   });
 });
 
+test('several processes can open and write the same new memory at once', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'memory-nav-parallel-'));
+  const script = `
+    const { MemoryStore } = await import(process.argv[1]);
+    const store = new MemoryStore(process.argv[2]);
+    const id = process.argv[3];
+    store.write({ path: 'shared/n' + id, title: 'Nota ' + id, subtitle: 'Paralela', tags: ['t' + id], content: 'Texto ' + id, confirmDistinct: true });
+    store.close();
+  `;
+  try {
+    const module = new URL('../src/store.js', import.meta.url).href;
+    await Promise.all(Array.from({ length: 8 }, (_, i) =>
+      promisify(execFile)(process.execPath, ['--input-type=module', '-e', script, module, dir, String(i)])));
+    const store = new MemoryStore(dir);
+    assert.match(store.browse({ path: 'shared' }), /TREE \/shared  ·  8 notes/);
+    store.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('self-heals when index.db is corrupted or files change externally on disk', () => {
   const dir = mkdtempSync(join(tmpdir(), 'memory-nav-heal-'));
   let store = new MemoryStore(dir);
   try {
+    createProject(store, 'domain');
     store.write({
       path: 'domain/rule',
       title: 'Regla inicial',
@@ -364,7 +396,7 @@ test('self-heals when index.db is corrupted or files change externally on disk',
     writeFileSync(join(dir, 'domain', 'stray.md'), '# Nota sin frontmatter\nNo debe romper el servidor.');
 
     store = new MemoryStore(dir);
-    const searchOut = store.search({ query: 'inicial' });
+    const searchOut = store.search({ query: 'inicial', path: 'domain' });
     assert.match(searchOut, /domain\/rule  ·  Regla inicial/);
 
     const browseOut = store.browse();

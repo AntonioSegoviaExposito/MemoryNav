@@ -36,6 +36,7 @@ export function createMemoryServer(configuredRoot) {
     {
       instructions: [
         'Agent-managed knowledge tree of concise Markdown notes indexed with SQLite FTS5 and a relation graph.',
+        'The first folder of every path is the project, and rules of one project never apply to another. First find yours: memory_browse without `path` lists each project with its repositories. If it has no note about something, say so instead of borrowing the answer from another project. "shared/" holds rules for every project; the project wins when they disagree.',
         'Find before reading: call memory_search (all fields, metadata ranked first) or memory_browse to inspect folders and existing tags. Every hit prints `path · title — subtitle [tags]` so you can triage at a glance and call memory_read only on relevant notes. "Domain rule" lines are the parent notes of the hits: their rules apply too.',
         'Use mode="exact" for literal symbols, endpoints and ticket IDs, or mode="regex" for edge-case patterns.',
         'status=accepted is a team decision to respect, status=draft is unverified, status=superseded no longer applies.',
@@ -65,7 +66,7 @@ export function createMemoryServer(configuredRoot) {
         'Generated automatically from note metadata — never create manual index notes. Check TAGS in the footer to reuse existing tag names when filtering or writing.',
       ].join(' '),
       inputSchema: {
-        path: z.string().optional().describe('Subtree folder path relative to root, e.g. "ucp/pago". Omit for root.'),
+        path: z.string().optional().describe('Project or folder inside it, e.g. "ucp" or "ucp/pago". Omit to list the projects.'),
         depth: z.number().int().min(1).max(5).optional().describe('Folder levels to expand (default 1, max 5).'),
         tags: z.array(z.string()).optional().describe('Keep only notes having all these tags (normalized to lowercase kebab-case).'),
         limit: z.number().int().min(1).max(200).optional().describe('Maximum folders and notes to list (default 50, max 200).'),
@@ -91,7 +92,8 @@ export function createMemoryServer(configuredRoot) {
         query: z.string().optional().describe('Search terms, literal string (`mode: "exact"`), or regular expression (`mode: "regex"`). Optional if `tags` is set.'),
         mode: z.enum(['fts', 'exact', 'regex']).optional().describe('Search engine: "fts" (default, BM25), "exact" (literal substring), or "regex" (regular expression).'),
         scope: z.enum(['meta', 'all']).optional().describe('"all" (default) searches every field; "meta" only title, subtitle, tags and path.'),
-        path: z.string().optional().describe('Restrict search to a folder subtree, e.g. "ucp/flujo".'),
+        path: z.string({ required_error: '`path` is required: call memory_browse without arguments to list the projects.' })
+          .describe('Your project ("ucp") or a folder inside it ("ucp/flujo"). Shared rules are always included, in their own section. Pass "*" only when the task is about several projects.'),
         tags: z.array(z.string()).optional().describe('Require all of these tags on matching notes.'),
         caseSensitive: z.boolean().optional().describe('Case-sensitive matching for "exact" and "regex" modes (default false).'),
         limit: z.number().int().min(1).max(50).optional().describe('Maximum results to return (default 15, max 50).'),
@@ -129,15 +131,16 @@ export function createMemoryServer(configuredRoot) {
         'A new note with the same content or nearly the same title as an existing one is NOT saved: patch that note, or pass `confirmDistinct: true` if yours is a different decision.',
       ].join(' '),
       inputSchema: {
-        path: z.string().describe('Target note path relative to root (without `.md`), e.g. "ucp/pago/token".'),
+        path: z.string().describe('Target note path starting with its project (without `.md`), e.g. "ucp/pago/token". Use "shared/..." only for rules that hold in every project.'),
         title: z.string().describe(`Short descriptive title (max ${LIMITS.MAX_TITLE_CHARS} chars).`),
         subtitle: z.string().describe(SUBTITLE),
         tags: z.array(z.string()).min(1).describe(`1 to ${LIMITS.MAX_TAGS} tags; normalized automatically to lowercase kebab-case without accents.`),
-        related: z.array(z.string()).optional().describe(`Optional paths of up to ${LIMITS.MAX_RELATED} directly related existing notes.`),
+        related: z.array(z.string()).optional().describe(`Optional paths of up to ${LIMITS.MAX_RELATED} directly related existing notes of the same project or "shared".`),
         status: STATUS,
         source: SOURCE,
         content: z.string().describe(`Concise Markdown body: reasons, exceptions and how to verify the rule (max ${LIMITS.MAX_BODY_CHARS} chars, no source code).`),
         overwrite: z.boolean().optional().describe('Replace the existing note at `path` completely (default false).'),
+        newProject: z.boolean().optional().describe('Required to start a project: `path` is its name alone ("ucp"), `subtitle` says what it is and names its repositories, and `content` sets its limits. Its notes then go in "ucp/...".'),
         confirmDistinct: z.boolean().optional().describe('Save although a possible duplicate was reported, after checking that it is a different decision (default false).'),
         force: z.boolean().optional().describe('Bypass length, count and source-code guardrails when you are certain (default false).'),
       },
@@ -175,11 +178,11 @@ export function createMemoryServer(configuredRoot) {
     DESTRUCTIVE,
     {
       title: 'Move or rename a note or folder',
-      description: 'Move or rename a single note or an entire folder subtree, updating the FTS5 index, rewriting `related` links across all notes so no references break, and pruning empty directories.',
+      description: 'Move or rename a single note or an entire folder subtree, updating the FTS5 index, rewriting `related` links across all notes so no references break, and pruning empty directories. Moving a project name to another renames the whole project. Moves that would link two projects are rejected.',
       inputSchema: {
         from: z.string().describe('Source note or folder path relative to root.'),
         to: z.string().describe('Destination note or folder path relative to root.'),
-        kind: z.enum(['auto', 'note', 'folder']).optional().describe('Disambiguate when both `<from>.md` and `<from>/` exist (default "auto").'),
+        kind: z.enum(['auto', 'note', 'folder']).optional().describe('Disambiguate when both `<from>.md` and `<from>/` exist (default "auto"). Ignored when renaming a project, which always moves both.'),
         overwrite: z.boolean().optional().describe('Allow replacing an existing destination note when moving a single note (default false).'),
       },
     },
