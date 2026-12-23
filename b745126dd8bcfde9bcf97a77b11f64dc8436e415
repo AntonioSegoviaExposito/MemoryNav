@@ -1,0 +1,47 @@
+.gitattributes
+  s_72e0411bffed13::t_f72ccabeddff81 1-2
+.gitignore
+  s_72e0411bffed13::t_f97547ca0c0644 1-2
+LICENSE
+  s_72e0411bffed13::t_3f2a7968dcc46b 1-24
+README.md
+  s_72e0411bffed13::t_1b6eae9770f1f7 1-78
+package.json
+  s_72e0411bffed13::t_8a11399b8522f7 1-17
+pnpm-lock.yaml
+  s_72e0411bffed13::t_4229f00189657a 1-789
+src/guardrails.js
+  s_72e0411bffed13::t_46c19a04c970c9 1-215
+src/index.js
+  s_72e0411bffed13::t_b1f821f0f86501 1-854
+src/note.js
+  s_72e0411bffed13::t_61b07c2f4fbcb7 1-186
+src/paths.js
+  s_72e0411bffed13::t_063d7563d7ffcd 1-97
+src/server.js
+  s_72e0411bffed13::t_4ff89924a2e88a 1-205
+src/store.js
+  s_72e0411bffed13::t_ec48cab307360b 1-689
+test/guardrails.test.js
+  s_72e0411bffed13::t_c13766f680fe24 1-226
+test/mcp-server.test.js
+  s_72e0411bffed13::t_cd0f0e4fc2b017 1-99
+test/search-and-graph.test.js
+  s_72e0411bffed13::t_e44ec2d786e84e 1-204
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "b745126dd8bcfde9bcf97a77b11f64dc8436e415",
+  "prompts": {},
+  "sessions": {
+    "s_72e0411bffed13": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d629142feffeg7jbNImxai66pG",
+        "model": "gemini-4-hydrogen"
+      },
+      "human_author": "antoniose <antoniose@ext.inditex.com>"
+    }
+  }
+}
