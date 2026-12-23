@@ -3,6 +3,7 @@ import {
   lstatSync,
   mkdirSync,
   readdirSync,
+  readFileSync,
   renameSync,
   rmdirSync,
   rmSync,
@@ -15,7 +16,9 @@ import { MemoryIndex } from './index.js';
 import {
   cleanSingleLine,
   normalizeRelated,
+  normalizeStatus,
   normalizeTags,
+  parseNote,
   serializeNote,
 } from './note.js';
 import {
@@ -25,7 +28,18 @@ import {
   resolveSafePath,
 } from './paths.js';
 
+const MAX_LINKS = 5;
+const MAX_DOMAIN_NOTES = 3;
+const BROWSE_LIMIT = 50;
+
 let tmpCounter = 0;
+
+/** Create a file, failing with EEXIST instead of replacing one that is already there. */
+function exclusiveWrite(filePath, content) {
+  mkdirSync(dirname(filePath), { recursive: true });
+  writeFileSync(filePath, content, { encoding: 'utf-8', flag: 'wx' });
+  return statSync(filePath);
+}
 
 function atomicWrite(filePath, content) {
   mkdirSync(dirname(filePath), { recursive: true });
@@ -59,9 +73,31 @@ function directoryExists(rootDir, relPath) {
   }
 }
 
-function formatNoteOneLiner(note, indent = '') {
-  const tags = note.tags.length ? `  [${note.tags.join(', ')}]` : '';
-  return `${indent}NOTE  ${note.path}  ·  ${note.title} — ${note.subtitle}${tags}`;
+/** True when `target` exists and is not `source` itself (a case-only rename on a case-insensitive disk). */
+function isOccupied(target, source) {
+  if (!existsSync(target)) return false;
+  const [a, b] = [statSync(target), statSync(source)];
+  return a.ino !== b.ino || a.dev !== b.dev;
+}
+
+function statusMark(note) {
+  return note.status ? `  status=${note.status}` : '';
+}
+
+function describeLink(note) {
+  return `${note.path}  ·  ${note.title} — ${note.subtitle}${statusMark(note)}`;
+}
+
+function describeNote(note) {
+  return `${note.path}  ·  ${note.title} — ${note.subtitle}  [${note.tags.join(', ')}]${statusMark(note)}`;
+}
+
+/** "3 hits", or "15 of 60 hits  ·  offset=0  ·  next offset=15" when the page is partial. */
+function pageLabel(shown, total, offset, singular, plural) {
+  const unit = total === 1 ? singular : plural;
+  if (shown === total) return `${total} ${unit}`;
+  const next = offset + shown < total ? `  ·  next offset=${offset + shown}` : '';
+  return `${shown} of ${total} ${unit}  ·  offset=${offset}${shown ? next : ''}`;
 }
 
 export class MemoryStore {
@@ -77,7 +113,40 @@ export class MemoryStore {
     this.index.close();
   }
 
-  browse({ path = '', depth = 1, tags = [] } = {}) {
+  /** Note fields from disk, the source of truth: includes metadata that the index does not keep. */
+  _load(path) {
+    return parseNote(readFileSync(noteFilePath(this.rootDir, path), 'utf-8'));
+  }
+
+  _save(path, note, write = atomicWrite) {
+    const st = write(noteFilePath(this.rootDir, path), serializeNote(note));
+    this.index.upsertOne({ ...note, path, mtimeMs: st.mtimeMs, size: st.size });
+  }
+
+  _unindexedFileError(path) {
+    const reason = this.index.invalidFiles.get(`${path}.md`) ?? 'its name differs in letter case';
+    return new Error(`PATH_EXISTS A file that is not indexed as a note already occupies "${path}.md" (${reason}). Nothing was changed. Choose another path, or fix that file on disk.`);
+  }
+
+  /** Notes named like the parent folders of `paths`, closest first: they hold the rules of the domain. */
+  _domainNotes(paths) {
+    const seen = new Set(paths);
+    const notes = [];
+    for (const path of paths) {
+      for (let i = path.lastIndexOf('/'); i > 0; i = path.lastIndexOf('/', i - 1)) {
+        const parent = path.slice(0, i);
+        if (seen.has(parent)) continue;
+        seen.add(parent);
+        const note = this.index.getNote(parent);
+        if (!note || note.status === 'superseded') continue;
+        notes.push(note);
+        if (notes.length === MAX_DOMAIN_NOTES) return notes;
+      }
+    }
+    return notes;
+  }
+
+  browse({ path = '', depth = 1, tags = [], limit = BROWSE_LIMIT, offset = 0 } = {}) {
     this.index.sync();
     const prefix = normalizeTreePath(path);
     const filterTags = normalizeTags(tags);
@@ -96,18 +165,9 @@ export class MemoryStore {
     const notes = this.index.listNotes({ prefix, tags: filterTags });
     const childNotes = prefix ? notes.filter(n => n.path.startsWith(`${prefix}/`)) : notes;
 
-    const lines = [];
-    const where = prefix ? `/${prefix}` : '/';
-    const headerParts = [
-      `TREE ${where}`,
-      `${childNotes.length} note${childNotes.length === 1 ? '' : 's'}`,
-      `depth ${maxDepth}`,
-    ];
-    if (filterTags.length) headerParts.push(`tags=[${filterTags.join(', ')}]`);
-    lines.push(headerParts.join('  ·  '), '');
-
-    if (exactNote && (!filterTags.length || filterTags.every(t => exactNote.tags.includes(t)))) {
-      lines.push(formatNoteOneLiner(exactNote));
+    const entries = [];
+    if (exactNote && filterTags.every(t => exactNote.tags.includes(t))) {
+      entries.push(`NOTE  ${describeNote(exactNote)}`);
     }
 
     const renderLevel = (folderPrefix, level) => {
@@ -147,21 +207,30 @@ export class MemoryStore {
 
       const sortedFolders = [...subFolders.entries()].sort((a, b) => a[0].localeCompare(b[0]));
       for (const [subPath, count] of sortedFolders) {
-        lines.push(`${indent}DIR   ${subPath}/  ·  ${count} note${count === 1 ? '' : 's'}`);
+        entries.push(`${indent}DIR   ${subPath}/  ·  ${count} note${count === 1 ? '' : 's'}`);
         if (level + 1 < maxDepth) {
           renderLevel(subPath, level + 1);
         }
       }
 
       for (const n of directNotes) {
-        lines.push(formatNoteOneLiner(n, indent));
+        entries.push(`${indent}NOTE  ${describeNote(n)}`);
       }
     };
 
     renderLevel(prefix, 0);
 
-    if (lines.length === 2) {
-      lines.push('Empty.');
+    const page = entries.slice(offset, offset + limit);
+    const headerParts = [
+      `TREE ${prefix ? `/${prefix}` : '/'}`,
+      `${childNotes.length} note${childNotes.length === 1 ? '' : 's'}`,
+      `depth ${maxDepth}`,
+    ];
+    if (filterTags.length) headerParts.push(`tags=[${filterTags.join(', ')}]`);
+    if (page.length < entries.length) headerParts.push(pageLabel(page.length, entries.length, offset, 'entry', 'entries'));
+    const lines = [headerParts.join('  ·  '), '', ...page];
+    if (page.length === 0) {
+      lines.push(entries.length ? `No entries at offset ${offset}.` : 'Empty.');
     }
 
     const topTags = this.index.listTags({ prefix, limit: 20 });
@@ -209,6 +278,7 @@ export class MemoryStore {
     tags = [],
     caseSensitive = false,
     limit = 15,
+    offset = 0,
   } = {}) {
     this.index.sync();
     const prefix = normalizeTreePath(path);
@@ -221,11 +291,12 @@ export class MemoryStore {
       tags: filterTags,
       caseSensitive,
       limit,
+      offset,
     });
 
     const head = [
       'SEARCH',
-      `${res.items.length} hit${res.items.length === 1 ? '' : 's'}`,
+      pageLabel(res.items.length, res.total, offset, 'hit', 'hits'),
       `mode=${res.mode}`,
       `scope=${res.scope}`,
     ];
@@ -234,19 +305,26 @@ export class MemoryStore {
 
     const lines = [head.join('  ·  ')];
 
-    if (res.fallback === 'body') {
-      lines.push('Note: 0 hits in title/subtitle/tags -> automatically expanded to note bodies.');
-    } else if (res.fallback === 'any-term') {
-      lines.push('Note: 0 hits matching all query terms -> showing partial term matches across all fields.');
+    if (res.fallback === 'any-term') {
+      lines.push('Note: no note has every query term -> showing partial matches, which may be unrelated.');
     } else if (res.fallback === 'exact') {
       lines.push('Note: punctuation-only query -> switched to exact substring search.');
+    }
+    if (res.missing?.length) {
+      lines.push(`Missing terms (in no note): [${res.missing.join(', ')}]`);
     }
 
     lines.push('');
 
     if (res.items.length === 0) {
+      if (res.total > 0) {
+        lines.push(`No results at offset ${offset}.`);
+        return lines.join('\n');
+      }
       const hints = ['No matching notes.'];
-      if (prefix || filterTags.length) {
+      if (scope === 'meta') {
+        hints.push('Only title, subtitle, tags and path were searched: drop `scope: "meta"` to include note bodies.');
+      } else if (prefix || filterTags.length) {
         hints.push('Try removing `path` or `tags` filters, or call memory_browse to inspect the tree.');
       } else if (mode === 'fts') {
         hints.push('Try broader keywords, `mode: "exact"` for literal symbols, or `mode: "regex"` for patterns.');
@@ -257,22 +335,23 @@ export class MemoryStore {
 
     for (const item of res.items) {
       const where = item.matchedIn?.length ? `  (in: ${item.matchedIn.join(', ')})` : '';
-      lines.push(`${item.path}  ·  ${item.title} — ${item.subtitle}  [${item.tags.join(', ')}]${where}`);
-      if (item.snippet) {
-        const ln = item.line > 0 ? `L${item.line}: ` : '';
-        lines.push(`  ${ln}${item.snippet}`);
-      }
+      lines.push(`${describeNote(item)}${where}`);
+      if (item.snippet) lines.push(`  L${item.line}: ${item.snippet}`);
+    }
+
+    const domain = this._domainNotes(res.items.map(i => i.path));
+    if (domain.length > 0) {
+      lines.push('', ...domain.map(n => `Domain rule: ${describeLink(n)}`));
     }
 
     return lines.join('\n');
   }
 
-  read({ path, from, lines: lineCount } = {}) {
+  read({ path, from, lines: lineCount, allLinks = false } = {}) {
     this.index.sync();
     const normPath = normalizeNotePath(path);
-    const note = this.index.getNote(normPath);
 
-    if (!note) {
+    if (!this.index.hasNote(normPath)) {
       if (directoryExists(this.rootDir, normPath)) {
         const count = this.index.listNotes({ prefix: normPath }).length;
         throw new Error(`"${normPath}" is a folder (${count} notes), not a note -> use memory_browse with path "${normPath}".`);
@@ -286,7 +365,7 @@ export class MemoryStore {
       try {
         const sug = this.index.search({ query: leaf, mode: 'fts', scope: 'meta', limit: 3 });
         if (sug.items.length > 0) {
-          suggestionText = `\nClosest notes:\n${sug.items.map(s => `  - ${s.path}  ·  ${s.title} — ${s.subtitle}`).join('\n')}`;
+          suggestionText = `\nClosest notes:\n${sug.items.map(s => `  - ${describeLink(s)}`).join('\n')}`;
         }
       } catch {
         // Ignore suggestion lookup errors.
@@ -294,31 +373,38 @@ export class MemoryStore {
       throw new Error(`Note "${normPath}" not found.${suggestionText}`);
     }
 
+    const note = this._load(normPath);
     const bodyLines = note.body.split('\n');
     const totalLines = bodyLines.length;
 
     const out = [
-      `NOTE ${note.path}  ·  ${totalLines} line${totalLines === 1 ? '' : 's'}  ·  ${note.charCount} chars`,
+      `NOTE ${normPath}  ·  ${totalLines} line${totalLines === 1 ? '' : 's'}  ·  ${note.body.length} chars`,
       `Title: ${note.title}`,
       `Subtitle: ${note.subtitle}`,
       `Tags: ${note.tags.join(', ')}`,
     ];
-
-    if (note.related.length > 0) {
-      out.push('Related:');
-      for (const rel of note.related) {
-        const target = this.index.getNote(rel);
-        out.push(`  -> ${rel}${target ? `  ·  ${target.title} — ${target.subtitle}` : '  ·  (missing)'}`);
-      }
+    if (note.status) {
+      out.push(`Status: ${note.status}${note.status === 'superseded' ? ' (historical: do not apply)' : ''}`);
+    }
+    if (note.source) out.push(`Source: ${note.source}`);
+    if (note.forced) out.push(`Forced: saved over the guardrails (${note.forced})`);
+    for (const parent of this._domainNotes([normPath])) {
+      out.push(`Domain rule: ${describeLink(parent)}`);
     }
 
-    const backlinks = this.index.getBacklinks(normPath);
-    if (backlinks.length > 0) {
-      out.push('Backlinks:');
-      for (const b of backlinks) {
-        out.push(`  <- ${b.path}  ·  ${b.title} — ${b.subtitle}`);
+    const addLinks = (label, links) => {
+      if (links.length === 0) return;
+      const shown = allLinks ? links : links.slice(0, MAX_LINKS);
+      out.push(`${label}:`, ...shown);
+      if (shown.length < links.length) {
+        out.push(`  … and ${links.length - shown.length} more (pass allLinks: true to list them)`);
       }
-    }
+    };
+    addLinks('Related', note.related.map(rel => {
+      const target = this.index.getNote(rel);
+      return `  -> ${target ? describeLink(target) : `${rel}  ·  (missing)`}`;
+    }));
+    addLinks('Backlinks', this.index.getBacklinks(normPath).map(b => `  <- ${describeLink(b)}`));
 
     out.push('');
 
@@ -348,9 +434,29 @@ export class MemoryStore {
     }
   }
 
-  write({ path, title, subtitle, tags, related = [], content, force = false } = {}) {
+  write({
+    path,
+    title,
+    subtitle,
+    tags,
+    related = [],
+    status,
+    source,
+    content,
+    overwrite = false,
+    confirmDistinct = false,
+    force = false,
+  } = {}) {
     this.index.sync();
     const normPath = normalizeNotePath(path);
+    const existing = this.index.getNote(normPath);
+    if (existing && !overwrite) {
+      throw new Error(`PATH_EXISTS "${normPath}" already exists (${existing.title} — ${existing.subtitle}). The note was NOT saved. Read it with memory_read and update it with memory_patch, or pass overwrite: true to replace it completely.`);
+    }
+    if (!existing && existsSync(noteFilePath(this.rootDir, normPath))) {
+      throw this._unindexedFileError(normPath);
+    }
+
     const cleanTitle = cleanSingleLine(title);
     const cleanSubtitle = cleanSingleLine(subtitle);
     const normTags = normalizeTags(tags);
@@ -368,43 +474,46 @@ export class MemoryStore {
     });
     this._ensureRelatedTargetsExist(normPath, normRelated);
 
-    const existed = this.index.hasNote(normPath);
-    const similar = existed
+    const similar = existing
       ? []
-      : this.index.findSimilar({ excludePath: normPath, title: cleanTitle, tags: normTags });
+      : this.index.findSimilar({ path: normPath, title: cleanTitle, tags: normTags, body: cleanBody });
+    const duplicates = similar.filter(s => s.duplicate);
+    if (duplicates.length > 0 && !confirmDistinct) {
+      throw new Error([
+        `POSSIBLE_DUPLICATE "${normPath}" was NOT saved. Existing notes:`,
+        ...duplicates.map(d => `  - ${describeNote(d)}  (${d.duplicate})`),
+        'Read the existing note and update it with memory_patch, or pass confirmDistinct: true if yours is a different decision.',
+      ].join('\n'));
+    }
 
-    const serialized = serializeNote({
+    const note = {
       title: cleanTitle,
       subtitle: cleanSubtitle,
       tags: normTags,
       related: normRelated,
+      status: normalizeStatus(status),
+      source: cleanSingleLine(source),
+      forced: warnings.join('; '),
+      extra: existing ? this._load(normPath).extra : '',
       body: cleanBody,
-    });
-    const fullFile = noteFilePath(this.rootDir, normPath);
-    const st = atomicWrite(fullFile, serialized);
-
-    this.index.upsertOne({
-      path: normPath,
-      title: cleanTitle,
-      subtitle: cleanSubtitle,
-      tags: normTags,
-      related: normRelated,
-      body: cleanBody,
-      mtimeMs: st.mtimeMs,
-      size: st.size,
-    });
+    };
+    try {
+      this._save(normPath, note, existing ? atomicWrite : exclusiveWrite);
+    } catch (err) {
+      if (err.code === 'EEXIST') throw this._unindexedFileError(normPath);
+      throw err;
+    }
 
     const out = [
-      `${existed ? 'UPDATED' : 'CREATED'} ${normPath}  ·  ${cleanBody.length} chars  ·  [${normTags.join(', ')}]`,
+      `${existing ? 'UPDATED' : 'CREATED'} ${normPath}  ·  ${cleanBody.length} chars  ·  [${normTags.join(', ')}]${statusMark(note)}`,
     ];
     if (warnings.length > 0) {
       out.push(`WARN saved with force=true: ${warnings.join('; ')}`);
     }
-    if (similar.length > 0) {
+    const suggestions = similar.filter(s => !s.duplicate);
+    if (suggestions.length > 0) {
       out.push('', 'SIMILAR EXISTING NOTES (consider merging or linking via `related` if redundant):');
-      for (const s of similar) {
-        out.push(`  - ${s.path}  ·  ${s.title} — ${s.subtitle}  [${s.tags.join(', ')}]`);
-      }
+      out.push(...suggestions.map(s => `  - ${describeNote(s)}`));
     }
     return out.join('\n');
   }
@@ -417,6 +526,8 @@ export class MemoryStore {
     addTags,
     removeTags,
     related,
+    status,
+    source,
     oldText,
     newText,
     append,
@@ -424,10 +535,10 @@ export class MemoryStore {
   } = {}) {
     this.index.sync();
     const normPath = normalizeNotePath(path);
-    const existing = this.index.getNote(normPath);
-    if (!existing) {
+    if (!this.index.hasNote(normPath)) {
       throw new Error(`Note "${normPath}" not found -> use memory_write to create a new note.`);
     }
+    const existing = this._load(normPath);
 
     const hasMutation =
       title !== undefined ||
@@ -436,6 +547,8 @@ export class MemoryStore {
       (Array.isArray(addTags) && addTags.length > 0) ||
       (Array.isArray(removeTags) && removeTags.length > 0) ||
       related !== undefined ||
+      status !== undefined ||
+      source !== undefined ||
       oldText !== undefined ||
       append !== undefined;
 
@@ -509,29 +622,21 @@ export class MemoryStore {
     });
     this._ensureRelatedTargetsExist(normPath, nextRelated);
 
-    const serialized = serializeNote({
+    const note = {
+      ...existing,
       title: nextTitle,
       subtitle: nextSubtitle,
       tags: nextTags,
       related: nextRelated,
+      status: status !== undefined ? normalizeStatus(status) : existing.status,
+      source: source !== undefined ? cleanSingleLine(source) : existing.source,
+      forced: warnings.join('; '),
       body: nextBody,
-    });
-    const fullFile = noteFilePath(this.rootDir, normPath);
-    const st = atomicWrite(fullFile, serialized);
-
-    this.index.upsertOne({
-      path: normPath,
-      title: nextTitle,
-      subtitle: nextSubtitle,
-      tags: nextTags,
-      related: nextRelated,
-      body: nextBody,
-      mtimeMs: st.mtimeMs,
-      size: st.size,
-    });
+    };
+    this._save(normPath, note);
 
     const out = [
-      `PATCHED ${normPath}  ·  ${nextBody.length} chars  ·  [${nextTags.join(', ')}]`,
+      `PATCHED ${normPath}  ·  ${nextBody.length} chars  ·  [${nextTags.join(', ')}]${statusMark(note)}`,
     ];
     if (warnings.length > 0) {
       out.push(`WARN saved with force=true: ${warnings.join('; ')}`);
@@ -566,11 +671,14 @@ export class MemoryStore {
     }
 
     if (resolvedKind === 'note') {
-      if (this.index.hasNote(dst) && !overwrite) {
-        throw new Error(`Destination note "${dst}" already exists. Pass overwrite: true to replace it.`);
-      }
       const srcFile = noteFilePath(this.rootDir, src);
       const dstFile = noteFilePath(this.rootDir, dst);
+      if (isOccupied(dstFile, srcFile)) {
+        if (!this.index.hasNote(dst)) throw this._unindexedFileError(dst);
+        if (!overwrite) {
+          throw new Error(`Destination note "${dst}" already exists. Pass overwrite: true to replace it.`);
+        }
+      }
       mkdirSync(dirname(dstFile), { recursive: true });
       renameSync(srcFile, dstFile);
       pruneEmptyParents(this.rootDir, dirname(src));
@@ -587,7 +695,7 @@ export class MemoryStore {
     }
     const srcDir = resolveSafePath(this.rootDir, src);
     const dstDir = resolveSafePath(this.rootDir, dst);
-    if (existsSync(dstDir)) {
+    if (isOccupied(dstDir, srcDir)) {
       throw new Error(`Destination folder "${dst}" already exists.`);
     }
 
@@ -616,28 +724,9 @@ export class MemoryStore {
 
     for (const meta of allNotes) {
       if (!meta.related.some(r => pathMap.has(r))) continue;
-      const full = this.index.getNote(meta.path);
-      if (!full) continue;
-
-      const nextRelated = normalizeRelated(
-        full.related.map(r => pathMap.get(r) ?? r),
-      ).filter(r => r !== full.path);
-
-      const serialized = serializeNote({
-        title: full.title,
-        subtitle: full.subtitle,
-        tags: full.tags,
-        related: nextRelated,
-        body: full.body,
-      });
-      const filePath = noteFilePath(this.rootDir, full.path);
-      const st = atomicWrite(filePath, serialized);
-      this.index.upsertOne({
-        ...full,
-        related: nextRelated,
-        mtimeMs: st.mtimeMs,
-        size: st.size,
-      });
+      const note = this._load(meta.path);
+      const related = normalizeRelated(note.related.map(r => pathMap.get(r) ?? r)).filter(r => r !== meta.path);
+      this._save(meta.path, { ...note, related });
       updatedCount++;
     }
 
@@ -661,26 +750,10 @@ export class MemoryStore {
     this.index.removeOne(normPath);
 
     const cleaned = [];
-    for (const b of backlinks) {
-      const full = this.index.getNote(b.path);
-      if (!full) continue;
-      const nextRelated = full.related.filter(r => r !== normPath);
-      const serialized = serializeNote({
-        title: full.title,
-        subtitle: full.subtitle,
-        tags: full.tags,
-        related: nextRelated,
-        body: full.body,
-      });
-      const bFile = noteFilePath(this.rootDir, full.path);
-      const st = atomicWrite(bFile, serialized);
-      this.index.upsertOne({
-        ...full,
-        related: nextRelated,
-        mtimeMs: st.mtimeMs,
-        size: st.size,
-      });
-      cleaned.push(full.path);
+    for (const { path: from } of backlinks) {
+      const note = this._load(from);
+      this._save(from, { ...note, related: note.related.filter(r => r !== normPath) });
+      cleaned.push(from);
     }
 
     const extra = cleaned.length > 0 ? `  ·  cleaned backlinks in: ${cleaned.join(', ')}` : '';

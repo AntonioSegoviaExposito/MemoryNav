@@ -44,13 +44,20 @@ Clients using the `mcpServers` format (oh-my-pi, Claude Desktop, Cursor, …):
 
 | Tool | Does |
 |------|------|
-| `memory_browse` | Automatic tree index by `path`, `depth` and optional `tags`: subfolders with note counts, notes (`path · title — subtitle [tags]`), and top existing tags with counts |
-| `memory_search` | Triage-first search: `fts` (BM25 over `title`, `subtitle`, `tags`, `path` by default, auto-falling back to bodies on 0 hits), `exact` (literal symbols/IDs), or `regex` (patterns), filterable by `path` and `tags` |
-| `memory_read` | Read a note (full body or line range `from`/`lines`) along with its outgoing `related` links and incoming `Backlinks` |
-| `memory_write` | Create or overwrite a note enforcing frontmatter, size and no-code guardrails (`force: true` overrides), plus duplicate-note hints on creation |
-| `memory_patch` | Surgical edits to `title`, `subtitle`, `tags` (`addTags`/`removeTags`), `related`, `oldText` -> `newText` or `append`, enforcing the same guardrails |
+| `memory_browse` | Automatic tree index by `path`, `depth` and optional `tags`: subfolders with note counts, notes (`path · title — subtitle [tags]`), and top existing tags with counts. Paged with `limit`/`offset` |
+| `memory_search` | `fts` (BM25 over every field, metadata first), `exact` (literal symbols/IDs), or `regex` (patterns), filterable by `path`, `tags` and `scope`. Reports the total and pages with `limit`/`offset` |
+| `memory_read` | Read a note (full body or line range `from`/`lines`) with its parent domain rules, `related` links and `Backlinks` (five of each unless `allLinks: true`) |
+| `memory_write` | Create a note enforcing frontmatter, size and no-code guardrails (`force: true` overrides). Rejects existing paths (`overwrite: true`) and likely duplicates (`confirmDistinct: true`) |
+| `memory_patch` | Surgical edits to `title`, `subtitle`, `tags` (`addTags`/`removeTags`), `related`, `status`, `source`, `oldText` -> `newText` or `append`, enforcing the same guardrails |
 | `memory_move` | Move or rename a note or folder subtree, rewriting `related` links across the tree and pruning empty folders |
 | `memory_delete` | Delete a note immediately, cleaning incoming `related` references and pruning empty folders |
+
+### How search ranks
+
+- Every field is searched. Title, tags, subtitle and path weigh more than the body, and a body line is quoted only when the match is not visible in the metadata.
+- Accents, plurals and filler words (`de`, `un`, `the`, …) are ignored. Short words and acronyms rank whole-word hits first, so `PAN` finds "PAN" before "Panel".
+- When no note has every term, partial matches are shown together with the terms found in no note.
+- A hit such as `ucp/payment/token` also prints the note `ucp/payment`, if it exists, as a `Domain rule`. Keep the boundaries of a domain in `payment.md` and its individual decisions in `payment/`.
 
 ## Note Format & Guardrails
 
@@ -59,19 +66,36 @@ Every note is a plain `.md` file on disk (source of truth):
 ```markdown
 ---
 title: "Payment token validation"
-subtitle: "How Google Pay tokens are verified before checkout completion"
+subtitle: "Checkout only completes after the Google Pay token is authorized"
 tags: [ucp, payment, google-pay]
 related: [ucp/flow/complete]
+status: accepted
+source: "ADR-042"
 ---
 
-Concise rules, contracts, invariants and ASCII/mermaid flows.
+Reasons, exceptions, how to verify the rule and ASCII/mermaid flows.
 ```
+
+The subtitle states the rule and where it applies, not the topic, because searches and links show it without opening the note.
+
+| Optional field | Meaning |
+|----------------|---------|
+| `status` | `accepted`: team decision to respect. `draft`: not validated yet. `superseded`: history, ranked last and never blocks a new note as a duplicate |
+| `source` | Evidence behind the note (ADR, ticket, PR, meeting) |
+| `forced` | Written by the server when a note was saved with `force: true`, with the reason. Removed once the note complies |
+
+Any other frontmatter field is kept as it is when a note is patched, moved or overwritten.
 
 By default, `memory_write` and `memory_patch` reject and **do not save** notes that break any guardrail unless `force: true` is passed:
 
 - **Body length:** max `10,000` characters (instructs the agent to summarize essential facts and retry).
 - **No source code:** blocks fenced programming language blocks (`js`, `ts`, `java`, `py`, `sql`, `bash`, …) and pasted code syntax while allowing inline `` `ClassName#method` `` references, ```` ```text ```` ASCII diagrams and ```` ```mermaid ```` diagrams.
 - **Metadata limits:** `title` ≤ `80` chars, `subtitle` ≤ `160` chars, `1–6` tags (auto-normalized to ASCII `kebab-case`), `0–5` `related` paths to existing notes.
+
+`memory_write` also protects what is already stored. `force` does not skip these checks, each one has its own parameter:
+
+- **No silent replacement:** an existing path is rejected unless `overwrite: true`. A file on disk that is not a valid note is never replaced.
+- **No duplicates:** a new note with the same body as another one, or nearly the same title in the same folder subtree or with two shared tags, is rejected unless `confirmDistinct: true`.
 
 ## Index
 

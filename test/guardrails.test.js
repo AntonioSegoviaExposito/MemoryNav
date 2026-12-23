@@ -102,6 +102,39 @@ test('code detector blocks programming code and allows prose, inline symbols & d
   assert.ok(detectCode('SELECT order_id, total FROM checkout_orders WHERE state = 1'));
   assert.ok(detectCode('```text\nconst sneak = require("fs");\n```'));
   assert.ok(detectCode('a = 1;\nb = 2;\nc = 3;'));
+  assert.ok(detectCode('select id from orders;'));
+  assert.ok(detectCode('select o.id, count(*) as total from orders o where o.state = 1'));
+  assert.ok(detectCode('delete from orders where id = 3'));
+
+  // Prose that only looks like code
+  assert.equal(detectCode('Si paga hoy;\nsi cancela mañana;\nsi devuelve después;'), null);
+  assert.equal(detectCode('Select the item from inventory;\nUpdate the order set by the customer.\nDelete from the cart what is out of stock.'), null);
+});
+
+test('frontmatter keeps unknown fields verbatim and validates status', () => {
+  const raw = [
+    '---',
+    'title: Regla',
+    'owner:',
+    '  team: pagos',
+    '  contacts:',
+    '    - ana',
+    'subtitle: Ámbito de la regla',
+    '# revisar en enero',
+    'tags:',
+    '  - pagos',
+    'source: ADR-045',
+    'status: Accepted',
+    '---',
+    'Cuerpo.',
+  ].join('\n');
+  const note = parseNote(raw);
+  assert.equal(note.status, 'accepted');
+  assert.equal(note.source, 'ADR-045');
+  assert.equal(note.extra, 'owner:\n  team: pagos\n  contacts:\n    - ana\n# revisar en enero');
+  assert.deepEqual(parseNote(serializeNote(note)), note);
+
+  assert.throws(() => parseNote(raw.replace('Accepted', 'done')), /Invalid status "done"/);
 });
 
 test('write guardrails block oversized body, code, and metadata limits unless force=true', () => {
@@ -159,6 +192,11 @@ test('write guardrails block oversized body, code, and metadata limits unless fo
       force: true,
     });
     assert.match(forcedCode, /WARN saved with force=true: code check bypassed/);
+
+    // The exception stays visible to later readers until the note complies
+    assert.match(store.read({ path: 'ucp/with-code' }), /Forced: saved over the guardrails \(code check bypassed/);
+    store.patch({ path: 'ucp/with-code', oldText: '```ts\nexport const x = 42;\n```', newText: 'el valor es 42.' });
+    assert.doesNotMatch(store.read({ path: 'ucp/with-code' }), /Forced:/);
 
     // 3. Metadata limits (title, subtitle, tags, related) blocked by default, allowed with force=true
     assert.throws(

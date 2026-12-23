@@ -1,5 +1,9 @@
 import { normalizeNotePath } from './paths.js';
 
+export const STATUSES = ['draft', 'accepted', 'superseded'];
+
+const KNOWN_FIELDS = new Set(['title', 'subtitle', 'tags', 'related', 'status', 'source', 'forced']);
+
 export class NoteFormatError extends Error {
   constructor(message) {
     super(message);
@@ -82,14 +86,23 @@ function parseInlineArray(raw) {
   return inner.split(',').map(unquoteYamlScalar).filter(Boolean);
 }
 
+/** Parse the known fields; everything else (other keys with their nested lines, comments) stays verbatim in `extra`. */
 function parseFrontmatterBlock(yamlText) {
   const fields = {};
+  const extra = [];
   const lines = yamlText.split('\n');
   let activeListKey = null;
+  let inExtra = false;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    if (!line.trim() || line.trim().startsWith('#')) continue;
+    const kvMatch = line.match(/^([A-Za-z_][\w-]*)\s*:\s*(.*)$/);
+    if (kvMatch) inExtra = !KNOWN_FIELDS.has(kvMatch[1]);
+    if (inExtra || line.trim().startsWith('#')) {
+      extra.push(line);
+      continue;
+    }
+    if (!line.trim()) continue;
 
     const listMatch = activeListKey && line.match(/^\s*-\s+(.*)$/);
     if (listMatch) {
@@ -97,7 +110,6 @@ function parseFrontmatterBlock(yamlText) {
       continue;
     }
 
-    const kvMatch = line.match(/^([A-Za-z_][\w-]*)\s*:\s*(.*)$/);
     if (!kvMatch) {
       throw new NoteFormatError(`Malformed frontmatter at line ${i + 2}: "${line}"`);
     }
@@ -116,10 +128,25 @@ function parseFrontmatterBlock(yamlText) {
     }
   }
 
-  return fields;
+  return { fields, extra: extra.join('\n').trimEnd() };
 }
 
-/** Parse strict MemoryNav `.md` note content into `{ title, subtitle, tags, related, body }`. */
+function textField(value) {
+  return cleanSingleLine(Array.isArray(value) ? value.join(', ') : value);
+}
+
+export function normalizeStatus(value) {
+  const status = textField(value).toLowerCase();
+  if (status && !STATUSES.includes(status)) {
+    throw new NoteFormatError(`Invalid status "${status}": use ${STATUSES.join(', ')}.`);
+  }
+  return status;
+}
+
+/**
+ * Parse strict MemoryNav `.md` note content into
+ * `{ title, subtitle, tags, related, status, source, forced, extra, body }`.
+ */
 export function parseNote(rawMarkdown) {
   if (typeof rawMarkdown !== 'string') {
     throw new NoteFormatError('Note content must be a string.');
@@ -131,7 +158,7 @@ export function parseNote(rawMarkdown) {
     throw new NoteFormatError('Missing YAML frontmatter delimited by "---".');
   }
 
-  const fields = parseFrontmatterBlock(match[1]);
+  const { fields, extra } = parseFrontmatterBlock(match[1]);
   const title = typeof fields.title === 'string' ? cleanSingleLine(fields.title) : '';
   const subtitle = typeof fields.subtitle === 'string' ? cleanSingleLine(fields.subtitle) : '';
   const rawTags = Array.isArray(fields.tags)
@@ -159,12 +186,31 @@ export function parseNote(rawMarkdown) {
   if (!subtitle) throw new NoteFormatError('Missing required frontmatter field "subtitle".');
   if (tags.length === 0) throw new NoteFormatError('Missing required frontmatter field "tags" (at least 1 tag).');
 
-  const body = (match[2] ?? '').trim();
-  return { title, subtitle, tags, related, body };
+  return {
+    title,
+    subtitle,
+    tags,
+    related,
+    status: normalizeStatus(fields.status),
+    source: textField(fields.source),
+    forced: textField(fields.forced),
+    extra,
+    body: (match[2] ?? '').trim(),
+  };
 }
 
-/** Serialize `{ title, subtitle, tags, related, body }` into canonical `.md` text. */
-export function serializeNote({ title, subtitle, tags, related = [], body }) {
+/** Serialize the fields returned by `parseNote` into canonical `.md` text. */
+export function serializeNote({
+  title,
+  subtitle,
+  tags,
+  related = [],
+  status = '',
+  source = '',
+  forced = '',
+  extra = '',
+  body,
+}) {
   const cleanTitle = cleanSingleLine(title);
   const cleanSubtitle = cleanSingleLine(subtitle);
   const normTags = normalizeTags(tags);
@@ -180,6 +226,10 @@ export function serializeNote({ title, subtitle, tags, related = [], body }) {
   if (normRelated.length > 0) {
     header.push(`related: [${normRelated.join(', ')}]`);
   }
+  if (status) header.push(`status: ${status}`);
+  if (source) header.push(`source: ${JSON.stringify(cleanSingleLine(source))}`);
+  if (forced) header.push(`forced: ${JSON.stringify(cleanSingleLine(forced))}`);
+  if (extra) header.push(extra);
   header.push('---');
 
   return `${header.join('\n')}\n\n${cleanBody}\n`;

@@ -5,6 +5,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { LIMITS } from './guardrails.js';
+import { STATUSES } from './note.js';
 import { MemoryStore } from './store.js';
 
 const { version } = JSON.parse(
@@ -12,8 +13,13 @@ const { version } = JSON.parse(
 );
 
 const READ_ONLY = { readOnlyHint: true, openWorldHint: false };
-const WRITE_SAFE = { readOnlyHint: false, destructiveHint: false, openWorldHint: false };
+// MCP reserves destructiveHint: false for purely additive tools. Every write here can replace or remove content.
 const DESTRUCTIVE = { readOnlyHint: false, destructiveHint: true, openWorldHint: false };
+
+const SUBTITLE = `The rule itself and where it applies, not the topic: "UCP only accepts Google Pay in the United States", not "Overview of payment methods" (max ${LIMITS.MAX_SUBTITLE_CHARS} chars). Searches and links show it, so readers often need nothing else.`;
+const STATUS = z.enum(STATUSES).optional().describe('"accepted": decision made by the team, to be respected (cite it in `source`). "draft": observation or deduction not validated yet, including anything you inferred from code. "superseded": replaced, kept as history and ranked last.');
+const SOURCE = z.string().max(200).optional().describe('Evidence behind the note: ADR, ticket, PR, meeting or person, e.g. "ADR-042".');
+const OFFSET = z.number().int().min(0).optional().describe('Results to skip. Use the `next offset` of the previous response to continue.');
 
 export function createMemoryServer(configuredRoot) {
   let store = null;
@@ -30,9 +36,11 @@ export function createMemoryServer(configuredRoot) {
     {
       instructions: [
         'Agent-managed knowledge tree of concise Markdown notes indexed with SQLite FTS5 and a relation graph.',
-        'Find before reading: call memory_search (searches title, subtitle, tags and path first, auto-falling back to note bodies on 0 hits) or memory_browse to inspect folders and existing tags. Every hit prints `path · title — subtitle [tags]` so you can triage at a glance and call memory_read only on relevant notes.',
-        'For global deep searches across note bodies, pass scope="all", mode="exact" (literal symbols, endpoints, ticket IDs) or mode="regex" (edge-case patterns).',
-        `Write atomic, high-signal notes without source code: title <= ${LIMITS.MAX_TITLE_CHARS} chars, subtitle <= ${LIMITS.MAX_SUBTITLE_CHARS} chars, 1-${LIMITS.MAX_TAGS} kebab-case tags, 0-${LIMITS.MAX_RELATED} related note paths, body <= ${LIMITS.MAX_BODY_CHARS} chars. Oversized notes or notes containing source code are rejected unless force=true.`,
+        'Find before reading: call memory_search (all fields, metadata ranked first) or memory_browse to inspect folders and existing tags. Every hit prints `path · title — subtitle [tags]` so you can triage at a glance and call memory_read only on relevant notes. "Domain rule" lines are the parent notes of the hits: their rules apply too.',
+        'Use mode="exact" for literal symbols, endpoints and ticket IDs, or mode="regex" for edge-case patterns.',
+        'status=accepted is a team decision to respect, status=draft is unverified, status=superseded no longer applies.',
+        `Write one decision per note, without source code: title <= ${LIMITS.MAX_TITLE_CHARS} chars, subtitle <= ${LIMITS.MAX_SUBTITLE_CHARS} chars stating the rule and where it applies, 1-${LIMITS.MAX_TAGS} kebab-case tags, 0-${LIMITS.MAX_RELATED} related note paths, body <= ${LIMITS.MAX_BODY_CHARS} chars with reasons, exceptions and how to verify it. Put the boundaries of a domain in "domain.md" and its decisions in "domain/".`,
+        'Existing notes are never replaced and likely duplicates are not saved unless you ask for it explicitly: prefer memory_patch on the existing note.',
       ].join(' '),
     },
   );
@@ -60,6 +68,8 @@ export function createMemoryServer(configuredRoot) {
         path: z.string().optional().describe('Subtree folder path relative to root, e.g. "ucp/pago". Omit for root.'),
         depth: z.number().int().min(1).max(5).optional().describe('Folder levels to expand (default 1, max 5).'),
         tags: z.array(z.string()).optional().describe('Keep only notes having all these tags (normalized to lowercase kebab-case).'),
+        limit: z.number().int().min(1).max(200).optional().describe('Maximum folders and notes to list (default 50, max 200).'),
+        offset: OFFSET,
       },
     },
     (s, args) => s.browse(args),
@@ -72,19 +82,20 @@ export function createMemoryServer(configuredRoot) {
       title: 'Search notes by metadata, content, exact text or regex',
       description: [
         'Primary discovery tool. Every result shows `path · title — subtitle [tags]` so you can decide what to read.',
-        '- `mode: "fts"` (default): accent-insensitive FTS5 BM25 prefix search. Defaults to `scope: "meta"` (`title`, `subtitle`, `tags`, `path`) for clean triage; if 0 metadata hits are found, automatically expands to note bodies.',
-        '- `mode: "exact"`: global literal substring match (ideal for class/method names, endpoints, error codes, IDs). Defaults to `scope: "all"`.',
-        '- `mode: "regex"`: global regular-expression search for edge-case patterns. Defaults to `scope: "all"`.',
-        'Pass `tags` without `query` to list every note carrying those tags.',
+        '- `mode: "fts"` (default): BM25 word search ignoring accents, plurals and filler words. Metadata hits rank above body hits, and short words or acronyms rank whole-word hits first. If no note has every term, it shows partial matches and names the terms found in no note.',
+        '- `mode: "exact"`: literal substring match (ideal for class/method names, endpoints, error codes, IDs).',
+        '- `mode: "regex"`: regular-expression search for edge-case patterns.',
+        'A line under a hit quotes the body when the match is not visible in the metadata. Superseded notes come last. Pass `tags` without `query` to list every note carrying those tags.',
       ].join('\n'),
       inputSchema: {
         query: z.string().optional().describe('Search terms, literal string (`mode: "exact"`), or regular expression (`mode: "regex"`). Optional if `tags` is set.'),
         mode: z.enum(['fts', 'exact', 'regex']).optional().describe('Search engine: "fts" (default, BM25), "exact" (literal substring), or "regex" (regular expression).'),
-        scope: z.enum(['meta', 'all']).optional().describe('"meta" searches title, subtitle, tags and path; "all" also searches note bodies and returns line snippets.'),
+        scope: z.enum(['meta', 'all']).optional().describe('"all" (default) searches every field; "meta" only title, subtitle, tags and path.'),
         path: z.string().optional().describe('Restrict search to a folder subtree, e.g. "ucp/flujo".'),
         tags: z.array(z.string()).optional().describe('Require all of these tags on matching notes.'),
         caseSensitive: z.boolean().optional().describe('Case-sensitive matching for "exact" and "regex" modes (default false).'),
         limit: z.number().int().min(1).max(50).optional().describe('Maximum results to return (default 15, max 50).'),
+        offset: OFFSET,
       },
     },
     (s, args) => s.search(args),
@@ -95,11 +106,12 @@ export function createMemoryServer(configuredRoot) {
     READ_ONLY,
     {
       title: 'Read a memory note and its relation graph',
-      description: 'Read a note by path, including its metadata (`title`, `subtitle`, `tags`), outgoing `related` links, incoming `Backlinks` from other notes, and full Markdown body (or a 1-based line slice via `from`/`lines`).',
+      description: 'Read a note by path: metadata (`title`, `subtitle`, `tags`, `status`, `source`), the rules of its parent domain notes, outgoing `related` links, incoming `Backlinks` (five of each unless `allLinks`), and the full Markdown body (or a 1-based line slice via `from`/`lines`).',
       inputSchema: {
         path: z.string().describe('Note path relative to root (with or without `.md`), e.g. "ucp/pago/token".'),
         from: z.number().int().min(1).optional().describe('Optional 1-based starting line of the body.'),
         lines: z.number().int().min(1).max(500).optional().describe('Optional number of body lines to read starting at `from`.'),
+        allLinks: z.boolean().optional().describe('List every related note and backlink instead of the first five (default false).'),
       },
     },
     (s, args) => s.read(args),
@@ -107,21 +119,26 @@ export function createMemoryServer(configuredRoot) {
 
   register(
     'memory_write',
-    WRITE_SAFE,
+    DESTRUCTIVE,
     {
-      title: 'Create or overwrite a memory note',
+      title: 'Create a memory note',
       description: [
-        'Create or overwrite a note with strict metadata and quality guardrails.',
+        'Create a note with strict metadata and quality guardrails. An existing path is rejected: use memory_patch, or `overwrite: true` to replace the whole note.',
         `Limits enforced by default (note is NOT saved on violation): body <= ${LIMITS.MAX_BODY_CHARS} chars, no source code (prose, contracts and ASCII/mermaid diagrams only), title <= ${LIMITS.MAX_TITLE_CHARS} chars, subtitle <= ${LIMITS.MAX_SUBTITLE_CHARS} chars, 1-${LIMITS.MAX_TAGS} tags, 0-${LIMITS.MAX_RELATED} related paths.`,
-        'If rejected for size or code, summarize the essential facts in prose and retry; pass `force: true` only when strictly necessary. Creating a new note also reports similar existing notes so you can avoid duplicates.',
+        'If rejected for size or code, summarize the essential facts in prose and retry; pass `force: true` only when strictly necessary, since the note stays marked as forced for every reader.',
+        'A new note with the same content or nearly the same title as an existing one is NOT saved: patch that note, or pass `confirmDistinct: true` if yours is a different decision.',
       ].join(' '),
       inputSchema: {
         path: z.string().describe('Target note path relative to root (without `.md`), e.g. "ucp/pago/token".'),
         title: z.string().describe(`Short descriptive title (max ${LIMITS.MAX_TITLE_CHARS} chars).`),
-        subtitle: z.string().describe(`One-line summary of what rule, contract or decision the note covers (max ${LIMITS.MAX_SUBTITLE_CHARS} chars).`),
+        subtitle: z.string().describe(SUBTITLE),
         tags: z.array(z.string()).min(1).describe(`1 to ${LIMITS.MAX_TAGS} tags; normalized automatically to lowercase kebab-case without accents.`),
         related: z.array(z.string()).optional().describe(`Optional paths of up to ${LIMITS.MAX_RELATED} directly related existing notes.`),
-        content: z.string().describe(`Concise Markdown body (max ${LIMITS.MAX_BODY_CHARS} chars, no source code).`),
+        status: STATUS,
+        source: SOURCE,
+        content: z.string().describe(`Concise Markdown body: reasons, exceptions and how to verify the rule (max ${LIMITS.MAX_BODY_CHARS} chars, no source code).`),
+        overwrite: z.boolean().optional().describe('Replace the existing note at `path` completely (default false).'),
+        confirmDistinct: z.boolean().optional().describe('Save although a possible duplicate was reported, after checking that it is a different decision (default false).'),
         force: z.boolean().optional().describe('Bypass length, count and source-code guardrails when you are certain (default false).'),
       },
     },
@@ -130,18 +147,20 @@ export function createMemoryServer(configuredRoot) {
 
   register(
     'memory_patch',
-    WRITE_SAFE,
+    DESTRUCTIVE,
     {
       title: 'Update metadata or body of an existing note',
-      description: 'Surgically update a note without rewriting all of it: edit `title`, `subtitle`, `tags` (replace all or `addTags`/`removeTags`), `related`, replace a unique `oldText` with `newText`, or `append` a section. Enforces the same size, metadata and no-code guardrails as `memory_write` unless `force: true`.',
+      description: 'Surgically update a note without rewriting all of it: edit `title`, `subtitle`, `tags` (replace all or `addTags`/`removeTags`), `related`, `status`, `source`, replace a unique `oldText` with `newText`, or `append` a section. Other frontmatter fields are kept. Enforces the same size, metadata and no-code guardrails as `memory_write` unless `force: true`.',
       inputSchema: {
         path: z.string().describe('Existing note path relative to root.'),
         title: z.string().optional().describe('New title.'),
-        subtitle: z.string().optional().describe('New subtitle.'),
+        subtitle: z.string().optional().describe(SUBTITLE),
         tags: z.array(z.string()).optional().describe('Replace the entire tag list.'),
         addTags: z.array(z.string()).optional().describe('Add tags to the existing list (cannot combine with `tags`).'),
         removeTags: z.array(z.string()).optional().describe('Remove tags from the existing list (cannot combine with `tags`).'),
         related: z.array(z.string()).optional().describe('Replace the `related` note paths list.'),
+        status: STATUS,
+        source: SOURCE,
         oldText: z.string().optional().describe('Exact unique substring in the note body to replace (requires `newText`).'),
         newText: z.string().optional().describe('Replacement text for `oldText` (pass "" to delete `oldText`).'),
         append: z.string().optional().describe('Markdown block to append at the end of the body (cannot combine with `oldText`).'),
@@ -153,7 +172,7 @@ export function createMemoryServer(configuredRoot) {
 
   register(
     'memory_move',
-    WRITE_SAFE,
+    DESTRUCTIVE,
     {
       title: 'Move or rename a note or folder',
       description: 'Move or rename a single note or an entire folder subtree, updating the FTS5 index, rewriting `related` links across all notes so no references break, and pruning empty directories.',

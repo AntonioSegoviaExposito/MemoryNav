@@ -41,6 +41,11 @@ test('MCP server exposes all 7 tools and executes full workflow over protocol', 
         ],
       );
 
+      // Every tool that can replace or remove content says so
+      for (const t of tools.filter(t => !t.annotations.readOnlyHint)) {
+        assert.equal(t.annotations.destructiveHint, true, t.name);
+      }
+
       // Guardrail rejection returns isError: true with ERR prefix
       const badWrite = await client.callTool({
         name: 'memory_write',

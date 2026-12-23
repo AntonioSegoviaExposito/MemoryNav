@@ -59,6 +59,11 @@ const CODE_LINE_PATTERNS = [
     re: /^\s*(?:SELECT\s+.+\s+FROM\s+[A-Za-z_][\w.]*|INSERT\s+INTO\s+[A-Za-z_][\w.]*|UPDATE\s+[A-Za-z_][\w.]*\s+SET\s+|CREATE\s+(?:TABLE|INDEX|VIEW)\s+)/,
   },
   {
+    // In any case, but only with a column list and a closing clause: "Select a carrier from the list" is prose.
+    label: 'SQL statement',
+    re: /^\s*(?:select\s+(?:distinct\s+)?[\w.*()]+(?:\s+as\s+\w+)?(?:\s*,\s*[\w.*()]+(?:\s+as\s+\w+)?)*\s+from\s+[\w."]+(?:\s+\w+)?\s*(?:;|\b(?:where|join|inner|left|order\s+by|group\s+by|limit)\b)|insert\s+into\s+[\w."]+\s*(?:\(|\bvalues\b|\bselect\b)|update\s+[\w."]+\s+set\s+[\w."]+\s*=|delete\s+from\s+[\w."]+\s*(?:;|where\s+[\w."]+\s*(?:[=<>]|in\b|is\b|like\b))|create\s+(?:table|index|view)\s+[\w."]+\s*(?:\(|\bon\b|\bas\b))/i,
+  },
+  {
     label: 'debug/print call',
     re: /^\s*(?:console\.(?:log|error|warn|info)|System\.out\.print(?:ln)?|fmt\.Print(?:ln|f)?|println!)\s*\(/,
   },
@@ -71,7 +76,8 @@ function stripInlineCode(line) {
 function isCodeEndingLine(trimmed) {
   if (!trimmed) return false;
   if (/^(?:[#>*|-]|\d+\.)\s/.test(trimmed) || trimmed.startsWith('|')) return false;
-  return /[;{}]$/.test(trimmed);
+  // A semicolon also ends prose clauses: it only counts next to an assignment or a call.
+  return /[{}]$/.test(trimmed) || (trimmed.endsWith(';') && /[\w$\])]\s*[-+*/]?=\s*\S|\w\(.*\)/.test(trimmed));
 }
 
 /**
