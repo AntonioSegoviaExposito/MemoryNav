@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
-import { serializeNote } from '../src/note.js';
+import { parseNote, serializeNote } from '../src/note.js';
 import { MemoryStore } from '../src/store.js';
 
 /** Paths of the hits, in order. */
@@ -429,14 +429,13 @@ test('automatically sets and preserves created/updated timestamps across write, 
     });
 
     const isoRe = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
-    const read1 = store.read({ path: 'ucp/rule' });
-    const created1 = read1.match(/^Created: (.+)$/m)?.[1];
-    const updated1 = read1.match(/^Updated: (.+)$/m)?.[1];
-    assert.match(created1 ?? '', isoRe);
+    const ruleFile = join(dir, 'ucp/rule.md');
+    const readRule = () => parseNote(readFileSync(ruleFile, 'utf8'));
+    const { created: created1, updated: updated1 } = readRule();
+    assert.match(created1, isoRe);
     assert.equal(updated1, created1);
 
     // Pin an older timestamp on disk to verify preservation without sleeping
-    const ruleFile = join(dir, 'ucp', 'rule.md');
     const oldCreated = '2025-01-10T08:00:00Z';
     const oldUpdated = '2025-02-15T09:30:00Z';
     writeFileSync(
@@ -448,15 +447,14 @@ test('automatically sets and preserves created/updated timestamps across write, 
 
     // Moving a related target rewrites links without altering created/updated
     store.move({ from: 'ucp/target', to: 'ucp/target-moved' });
-    const afterMove = store.read({ path: 'ucp/rule' });
-    assert.match(afterMove, new RegExp(`Created: ${oldCreated}\\nUpdated: ${oldUpdated}`));
+    assert.equal(readRule().created, oldCreated);
+    assert.equal(readRule().updated, oldUpdated);
 
     // Patching preserves created and updates updated
     store.patch({ path: 'ucp/rule', append: 'Extra detail.' });
-    const afterPatch = store.read({ path: 'ucp/rule' });
-    const updatedAfterPatch = afterPatch.match(/^Updated: (.+)$/m)?.[1];
-    assert.match(afterPatch, new RegExp(`Created: ${oldCreated}`));
-    assert.match(updatedAfterPatch ?? '', isoRe);
+    const { updated: updatedAfterPatch } = readRule();
+    assert.equal(readRule().created, oldCreated);
+    assert.match(updatedAfterPatch, isoRe);
     assert.notEqual(updatedAfterPatch, oldUpdated);
 
     // Overwriting preserves created and updates updated
@@ -469,10 +467,9 @@ test('automatically sets and preserves created/updated timestamps across write, 
       content: 'Replaced body.',
       overwrite: true,
     });
-    const afterOverwrite = store.read({ path: 'ucp/rule' });
-    const updatedAfterOverwrite = afterOverwrite.match(/^Updated: (.+)$/m)?.[1];
-    assert.match(afterOverwrite, new RegExp(`Created: ${oldCreated}`));
-    assert.notEqual(updatedAfterOverwrite, oldUpdated);
+    assert.equal(readRule().created, oldCreated);
+    assert.match(readRule().updated, isoRe);
+    assert.notEqual(readRule().updated, oldUpdated);
 
     // Legacy valid note without created/updated stays readable and gets timestamps on patch
     const legacyFile = join(dir, 'ucp', 'legacy.md');
@@ -482,12 +479,15 @@ test('automatically sets and preserves created/updated timestamps across write, 
       tags: ['ucp'],
       body: 'Old body.',
     }));
-    const legacyRead = store.read({ path: 'ucp/legacy' });
-    assert.doesNotMatch(legacyRead, /^Created:/m);
+    const original = readFileSync(legacyFile, 'utf8');
+    assert.match(store.read({ path: 'ucp/legacy' }), /NEEDS VERIFICATION/);
+    assert.equal(readFileSync(legacyFile, 'utf8'), original);
     store.patch({ path: 'ucp/legacy', append: 'Now tracked.' });
-    const legacyPatched = store.read({ path: 'ucp/legacy' });
-    assert.match(legacyPatched, /^Created: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/m);
-    assert.match(legacyPatched, /^Updated: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/m);
+    const repaired = parseNote(readFileSync(legacyFile, 'utf8'));
+    assert.match(repaired.created, isoRe);
+    assert.match(repaired.updated, isoRe);
+    assert.equal(repaired.createdEstimated, true);
+    assert.equal(repaired.pendingReview, true);
   } finally {
     store.close();
     rmSync(dir, { recursive: true, force: true });

@@ -18,10 +18,10 @@ import {
   normalizeRelated,
   normalizeStatus,
   normalizeTags,
-  nowTimestamp,
-  parseNote,
+  parseStoredNote,
   serializeNote,
 } from './note.js';
+import { editTimes, relativeTime, REVIEW_TAG, reviewDueMs } from './time.js';
 import {
   canLink,
   isUnderSubtree,
@@ -95,12 +95,26 @@ function statusMark(note) {
   return note.status ? `  status=${note.status}` : '';
 }
 
+function writableTags(tags) {
+  const normalized = normalizeTags(tags);
+  if (normalized.includes(REVIEW_TAG)) {
+    throw new Error(`"${REVIEW_TAG}" is automatic. After checking the note, call memory_patch with verified: true.`);
+  }
+  return normalized;
+}
+
+function displayTags(tags, needsReview) {
+  return needsReview ? [...tags, REVIEW_TAG] : tags;
+}
+
 function describeLink(note) {
-  return `${note.path}  ·  ${note.title} — ${note.subtitle}${statusMark(note)}`;
+  const warning = note.needsReview ? `  [${REVIEW_TAG}]` : '';
+  return `${note.path}  ·  ${note.title} — ${note.subtitle}${statusMark(note)}${warning}`;
 }
 
 function describeNote(note) {
-  return `${note.path}  ·  ${note.title} — ${note.subtitle}  [${note.tags.join(', ')}]${statusMark(note)}`;
+  const tags = displayTags(note.tags, note.needsReview);
+  return `${note.path}  ·  ${note.title} — ${note.subtitle}  [${tags.join(', ')}]${statusMark(note)}  ·  Updated ${relativeTime(note.updated)}`;
 }
 
 function describeHit(item) {
@@ -132,7 +146,8 @@ export class MemoryStore {
 
   /** Note fields from disk, the source of truth: includes metadata that the index does not keep. */
   _load(path) {
-    return parseNote(readFileSync(noteFilePath(this.rootDir, path), 'utf-8'));
+    const file = noteFilePath(this.rootDir, path);
+    return parseStoredNote(readFileSync(file, 'utf-8'), statSync(file));
   }
 
   _save(path, note, write = atomicWrite) {
@@ -194,10 +209,8 @@ export class MemoryStore {
     const maxDepth = Math.max(1, Math.min(Number(depth) || 1, 5));
 
     const hasDir = prefix === '' || directoryExists(this.rootDir, prefix);
-    const exactNote = prefix ? this.index.getNote(prefix) : null;
-
     if (prefix && !hasDir) {
-      if (exactNote) {
+      if (this.index.hasNote(prefix)) {
         throw new Error(`"${prefix}" is a note, not a folder -> use memory_read with path "${prefix}".`);
       }
       throw new Error(this._missingFolderMessage(prefix));
@@ -207,7 +220,8 @@ export class MemoryStore {
     const childNotes = prefix ? notes.filter(n => n.path.startsWith(`${prefix}/`)) : notes;
 
     const entries = [];
-    if (exactNote && filterTags.every(t => exactNote.tags.includes(t))) {
+    const exactNote = prefix && notes.find(n => n.path === prefix);
+    if (exactNote) {
       entries.push(`NOTE  ${describeNote(exactNote)}`);
     }
 
@@ -425,6 +439,8 @@ export class MemoryStore {
     }
 
     const note = this._load(normPath);
+    const now = Date.now();
+    const needsReview = reviewDueMs(note) < now;
     const bodyLines = note.body.split('\n');
     const totalLines = bodyLines.length;
 
@@ -432,14 +448,17 @@ export class MemoryStore {
       `NOTE ${normPath}  ·  ${totalLines} line${totalLines === 1 ? '' : 's'}  ·  ${note.body.length} chars`,
       `Title: ${note.title}`,
       `Subtitle: ${note.subtitle}`,
-      `Tags: ${note.tags.join(', ')}`,
+      `Tags: ${displayTags(note.tags, needsReview).join(', ')}`,
     ];
     if (note.status) {
       out.push(`Status: ${note.status}${note.status === 'superseded' ? ' (historical: do not apply)' : ''}`);
     }
     if (note.source) out.push(`Source: ${note.source}`);
-    if (note.created) out.push(`Created: ${note.created}`);
-    if (note.updated) out.push(`Updated: ${note.updated}`);
+    out.push(`Created: ${relativeTime(note.created, now)}${note.createdEstimated ? ' (estimated)' : ''}`);
+    out.push(`Updated: ${relativeTime(note.updated, now)}`);
+    if (needsReview) {
+      out.push('NEEDS VERIFICATION: Check current evidence before relying on this note. Confirm with memory_patch and verified: true.');
+    }
     if (note.forced) out.push(`Forced: saved over the guardrails (${note.forced})`);
     for (const parent of this._domainNotes([normPath])) {
       out.push(`Domain rule: ${describeLink(parent)}`);
@@ -500,7 +519,11 @@ export class MemoryStore {
     }
   }
 
-  write({
+  write(args) {
+    return this.index.withWrite(() => this._write(args));
+  }
+
+  _write({
     path,
     title,
     subtitle,
@@ -538,7 +561,7 @@ export class MemoryStore {
 
     const cleanTitle = cleanSingleLine(title);
     const cleanSubtitle = cleanSingleLine(subtitle);
-    const normTags = normalizeTags(tags);
+    const normTags = writableTags(tags);
     const normRelated = normalizeRelated(related);
     const cleanBody = String(content ?? '').replace(/\r\n/g, '\n').trim();
 
@@ -573,7 +596,6 @@ export class MemoryStore {
     }
 
     const previous = existing ? this._load(normPath) : null;
-    const now = nowTimestamp();
     const note = {
       title: cleanTitle,
       subtitle: cleanSubtitle,
@@ -581,8 +603,7 @@ export class MemoryStore {
       related: normRelated,
       status: normalizeStatus(status),
       source: cleanSingleLine(source),
-      created: previous?.created || now,
-      updated: now,
+      ...editTimes(previous),
       forced: warnings.join('; '),
       extra: previous ? previous.extra : '',
       body: cleanBody,
@@ -595,7 +616,7 @@ export class MemoryStore {
     }
 
     const out = [
-      `${existing ? 'UPDATED' : 'CREATED'} ${normPath}  ·  ${cleanBody.length} chars  ·  [${normTags.join(', ')}]${statusMark(note)}`,
+      `${existing ? 'UPDATED' : 'CREATED'} ${normPath}  ·  ${cleanBody.length} chars  ·  [${displayTags(normTags, note.pendingReview).join(', ')}]${statusMark(note)}`,
     ];
     if (warnings.length > 0) {
       out.push(`WARN saved with force=true: ${warnings.join('; ')}`);
@@ -608,7 +629,11 @@ export class MemoryStore {
     return out.join('\n');
   }
 
-  patch({
+  patch(args) {
+    return this.index.withWrite(() => this._patch(args));
+  }
+
+  _patch({
     path,
     title,
     subtitle,
@@ -621,6 +646,7 @@ export class MemoryStore {
     oldText,
     newText,
     append,
+    verified = false,
     force = false,
   } = {}) {
     this.index.sync();
@@ -642,7 +668,7 @@ export class MemoryStore {
       oldText !== undefined ||
       append !== undefined;
 
-    if (!hasMutation) {
+    if (!hasMutation && verified !== true) {
       throw new Error('No changes specified in memory_patch.');
     }
     if (tags !== undefined && (addTags?.length || removeTags?.length)) {
@@ -660,12 +686,12 @@ export class MemoryStore {
 
     let nextTags = existing.tags;
     if (tags !== undefined) {
-      nextTags = normalizeTags(tags);
+      nextTags = writableTags(tags);
     } else if (addTags?.length || removeTags?.length) {
-      const toRemove = new Set(normalizeTags(removeTags ?? []));
+      const toRemove = new Set(writableTags(removeTags ?? []));
       nextTags = normalizeTags([
         ...existing.tags.filter(t => !toRemove.has(t)),
-        ...(addTags ?? []),
+        ...writableTags(addTags ?? []),
       ]);
     }
 
@@ -712,7 +738,6 @@ export class MemoryStore {
     });
     this._ensureRelatedTargetsExist(normPath, nextRelated);
 
-    const now = nowTimestamp();
     const note = {
       ...existing,
       title: nextTitle,
@@ -721,15 +746,14 @@ export class MemoryStore {
       related: nextRelated,
       status: status !== undefined ? normalizeStatus(status) : existing.status,
       source: source !== undefined ? cleanSingleLine(source) : existing.source,
-      created: existing.created || now,
-      updated: now,
+      ...editTimes(existing, verified === true),
       forced: warnings.join('; '),
       body: nextBody,
     };
     this._save(normPath, note);
 
     const out = [
-      `PATCHED ${normPath}  ·  ${nextBody.length} chars  ·  [${nextTags.join(', ')}]${statusMark(note)}`,
+      `PATCHED ${normPath}  ·  ${nextBody.length} chars  ·  [${displayTags(nextTags, note.pendingReview).join(', ')}]${statusMark(note)}`,
     ];
     if (warnings.length > 0) {
       out.push(`WARN saved with force=true: ${warnings.join('; ')}`);
@@ -737,7 +761,11 @@ export class MemoryStore {
     return out.join('\n');
   }
 
-  move({ from, to, kind = 'auto', overwrite = false } = {}) {
+  move(args) {
+    return this.index.withWrite(() => this._move(args));
+  }
+
+  _move({ from, to, kind = 'auto', overwrite = false } = {}) {
     this.index.sync();
     const src = normalizeNotePath(from);
     const dst = normalizeNotePath(to);
@@ -872,7 +900,11 @@ export class MemoryStore {
     return updatedCount;
   }
 
-  remove({ path } = {}) {
+  remove(args) {
+    return this.index.withWrite(() => this._remove(args));
+  }
+
+  _remove({ path } = {}) {
     this.index.sync();
     const normPath = normalizeNotePath(path);
     if (!this.index.hasNote(normPath)) {

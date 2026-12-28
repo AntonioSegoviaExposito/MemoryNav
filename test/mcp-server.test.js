@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -107,8 +107,22 @@ test('MCP server exposes all 7 tools and executes full workflow over protocol', 
         arguments: { path: 'api/orders', from: 1, lines: 5 },
       });
       assert.ok(!readRes.isError);
-      assert.match(readRes.content[0].text, /Created: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\nUpdated: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z/);
+      assert.match(readRes.content[0].text, /Created: just now\nUpdated: just now/);
       assert.match(readRes.content[0].text, /\[Lines 1-1 of 1\]/);
+
+      const file = join(dir, 'api/orders.md');
+      const raw = readFileSync(file, 'utf8');
+      writeFileSync(file, raw.replace(/^(created|updated): .+$/gm, '$1: 2000-01-01T00:00:00Z') + '\n');
+      const due = () => client.callTool({ name: 'memory_search', arguments: { path: 'api', tags: ['needs-verify'] } });
+      assert.match((await due()).content[0].text, /api\/orders .*needs-verify/);
+      for (const verified of [false, 'true']) {
+        const bad = await client.callTool({ name: 'memory_patch', arguments: { path: 'api/orders', verified } });
+        assert.equal(bad.isError, true);
+      }
+      const confirm = await client.callTool({ name: 'memory_patch', arguments: { path: 'api/orders', verified: true } });
+      assert.match(confirm.content[0].text, /^PATCHED api\/orders/);
+      assert.match((await due()).content[0].text, /0 hits/);
+      assert.doesNotMatch(readFileSync(file, 'utf8'), /^(verified|needs-verify):/m);
     });
   } finally {
     rmSync(dir, { recursive: true, force: true });

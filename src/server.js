@@ -39,7 +39,8 @@ export function createMemoryServer(configuredRoot) {
         'The first folder of every path is the project, and rules of one project never apply to another. First find yours: memory_browse without `path` lists each project with its repositories. If it has no note about something, say so instead of borrowing the answer from another project. "shared/" holds rules for every project; the project wins when they disagree.',
         'Find before reading: call memory_search (all fields, metadata ranked first) or memory_browse to inspect folders and existing tags. Every hit prints `path · title — subtitle [tags]` so you can triage at a glance and call memory_read only on relevant notes. "Domain rule" lines are the parent notes of the hits: their rules apply too.',
         'Use mode="exact" for literal symbols, endpoints and ticket IDs, or mode="regex" for edge-case patterns.',
-        'status=accepted is a team decision to respect, status=draft is unverified, status=superseded no longer applies.',
+        'status=accepted is a team decision to respect, status=draft is provisional, status=superseded no longer applies.',
+        'The automatic needs-verify tag appears after six calendar months without an update or when dates are unreliable. Check current evidence before relying on a flagged note, including a domain rule. Only memory_patch with verified: true clears the reminder. Confirmation does not change status.',
         `Write one decision per note, without source code: title <= ${LIMITS.MAX_TITLE_CHARS} chars, subtitle <= ${LIMITS.MAX_SUBTITLE_CHARS} chars stating the rule and where it applies, 1-${LIMITS.MAX_TAGS} kebab-case tags, 0-${LIMITS.MAX_RELATED} related note paths, body <= ${LIMITS.MAX_BODY_CHARS} chars with reasons, exceptions and how to verify it. Put the boundaries of a domain in "domain.md" and its decisions in "domain/".`,
         'Existing notes are never replaced and likely duplicates are not saved unless you ask for it explicitly: prefer memory_patch on the existing note.',
       ].join(' '),
@@ -68,7 +69,7 @@ export function createMemoryServer(configuredRoot) {
       inputSchema: {
         path: z.string().optional().describe('Project or folder inside it, e.g. "ucp" or "ucp/pago". Omit to list the projects.'),
         depth: z.number().int().min(1).max(5).optional().describe('Folder levels to expand (default 1, max 5).'),
-        tags: z.array(z.string()).optional().describe('Keep only notes having all these tags (normalized to lowercase kebab-case).'),
+        tags: z.array(z.string()).optional().describe('Keep notes having all these tags, including the automatic needs-verify tag.'),
         limit: z.number().int().min(1).max(200).optional().describe('Maximum folders and notes to list (default 50, max 200).'),
         offset: OFFSET,
       },
@@ -94,7 +95,7 @@ export function createMemoryServer(configuredRoot) {
         scope: z.enum(['meta', 'all']).optional().describe('"all" (default) searches every field; "meta" only title, subtitle, tags and path.'),
         path: z.string({ required_error: '`path` is required: call memory_browse without arguments to list the projects.' })
           .describe('Your project ("ucp") or a folder inside it ("ucp/flujo"). Shared rules are always included, in their own section. Pass "*" only when the task is about several projects.'),
-        tags: z.array(z.string()).optional().describe('Require all of these tags on matching notes.'),
+        tags: z.array(z.string()).optional().describe('Require all these tags. Use ["needs-verify"] to find notes due for review.'),
         caseSensitive: z.boolean().optional().describe('Case-sensitive matching for "exact" and "regex" modes (default false).'),
         limit: z.number().int().min(1).max(50).optional().describe('Maximum results to return (default 15, max 50).'),
         offset: OFFSET,
@@ -108,7 +109,7 @@ export function createMemoryServer(configuredRoot) {
     READ_ONLY,
     {
       title: 'Read a memory note and its relation graph',
-      description: 'Read a note by path: metadata (`title`, `subtitle`, `tags`, `status`, `source`, `created`, `updated`), the rules of its parent domain notes, outgoing `related` links, incoming `Backlinks` (five of each unless `allLinks`), and the full Markdown body (or a 1-based line slice via `from`/`lines`).',
+      description: 'Read a note by path with metadata, relative creation and update times, review warnings, parent domain rules, outgoing `related` links, incoming `Backlinks` (five of each unless `allLinks`), and the full Markdown body (or a 1-based line slice via `from`/`lines`).',
       inputSchema: {
         path: z.string().describe('Note path relative to root (with or without `.md`), e.g. "ucp/pago/token".'),
         from: z.number().int().min(1).optional().describe('Optional 1-based starting line of the body.'),
@@ -167,6 +168,7 @@ export function createMemoryServer(configuredRoot) {
         oldText: z.string().optional().describe('Exact unique substring in the note body to replace (requires `newText`).'),
         newText: z.string().optional().describe('Replacement text for `oldText` (pass "" to delete `oldText`).'),
         append: z.string().optional().describe('Markdown block to append at the end of the body (cannot combine with `oldText`).'),
+        verified: z.literal(true).optional().describe('After checking current evidence, pass true to clear needs-verify and restart the six-month window. Can be used alone. Refreshes updated without changing status.'),
         force: z.boolean().optional().describe('Bypass length, count and source-code guardrails when you are certain (default false).'),
       },
     },

@@ -48,7 +48,7 @@ Clients using the `mcpServers` format (oh-my-pi, Claude Desktop, Cursor, …):
 | `memory_search` | `fts` (BM25 over every field, metadata first), `exact` (literal symbols/IDs), or `regex` (patterns) inside one project (`path`, required) plus `shared/`, filterable by `tags` and `scope`. `path: "*"` searches every project. Reports the total and pages with `limit`/`offset` |
 | `memory_read` | Read a note (full body or line range `from`/`lines`) with its parent domain rules, `related` links and `Backlinks` (five of each unless `allLinks: true`) |
 | `memory_write` | Create a note enforcing frontmatter, size and no-code guardrails (`force: true` overrides). Rejects existing paths (`overwrite: true`), likely duplicates (`confirmDistinct: true`) and unknown projects (`newProject: true` creates one) |
-| `memory_patch` | Surgical edits to `title`, `subtitle`, `tags` (`addTags`/`removeTags`), `related`, `status`, `source`, `oldText` -> `newText` or `append`, enforcing the same guardrails |
+| `memory_patch` | Edit metadata, replace a unique `oldText` with `newText`, or `append` content. Pass `verified: true` after checking a note to clear its review reminder |
 | `memory_move` | Move or rename a note or folder subtree, rewriting `related` links across the tree and pruning empty folders. Also renames a whole project |
 | `memory_delete` | Delete a note immediately, cleaning incoming `related` references and pruning empty folders |
 
@@ -104,8 +104,10 @@ The subtitle states the rule and where it applies, not the topic, because search
 |----------------|---------|
 | `status` | `accepted`: team decision to respect. `draft`: not validated yet. `superseded`: history, ranked last and never blocks a new note as a duplicate |
 | `source` | Evidence behind the note (ADR, ticket, PR, meeting) |
-| `created` | Set automatically by the server (ISO-8601 UTC) when the note is created; preserved across edits and overwrites |
+| `created` | Set automatically by the server (ISO-8601 UTC) when the note is created and preserved across edits and overwrites |
 | `updated` | Updated automatically by the server (ISO-8601 UTC) on every `memory_write` and `memory_patch` |
+| `createdEstimated` | Set to `true` when the original creation time had to be estimated |
+| `needs-verify` | Set to `true` when saving a pending reminder that could otherwise be lost, for example when editing an overdue note |
 | `forced` | Written by the server when a note was saved with `force: true`, with the reason. Removed once the note complies |
 
 Any other frontmatter field is kept as it is when a note is patched, moved or overwritten.
@@ -121,6 +123,28 @@ By default, `memory_write` and `memory_patch` reject and **do not save** notes t
 - **No silent replacement:** an existing path is rejected unless `overwrite: true`. A file on disk that is not a valid note is never replaced.
 - **No duplicates:** a new note with the same body as another one, or nearly the same title in the same folder subtree or with two shared tags, within its project, is rejected unless `confirmDistinct: true`.
 
+## Dates and review reminders
+
+Markdown keeps absolute UTC dates. `memory_read` shows the relative creation and update times. Search and browse show the update age (for example, `Updated 3 hours ago`). The server calculates these at request time. Moving notes and repairing their links preserve the original times.
+
+New notes start with no review required. Once **more than six calendar months** have elapsed since `updated`, MemoryNav adds the automatic `needs-verify` tag to results. The deadline uses the same UTC time and clamps to the last day of the target month when necessary. The tag also appears on domain rules and links. It is separate from `status` and uses none of the six user tag slots.
+
+1. Find notes due for review with `memory_search` or `memory_browse`, for example `{"path":"ucp","tags":["needs-verify"]}`. Combine it with other tags to narrow the results.
+2. Read the note and check its claims against current evidence before using them.
+3. Confirm with `memory_patch` and `{"path":"ucp/pago/token","verified":true}`. This can accompany a correction. It clears the reminder and refreshes `updated`, starting a new six-month window. The command does not store a `verified` field or approve a draft.
+
+Before the deadline, ordinary edits refresh `updated` and move the deadline. Once the reminder is active, **only an explicit confirmation clears it**. An edit or overwrite keeps it pending in the Markdown header so it survives index rebuilds. Reads never rewrite Markdown. Adding or removing the reserved tag manually through the MCP is rejected.
+
+Missing, invalid, future or inconsistent timestamps are recovered in memory and repaired on the next save. An unambiguous legacy `date` can supply the creation time. The server uses the remaining valid timestamps and file times for estimates. If neither timestamp is reliable or the dates are reversed, the note needs review. Other frontmatter is preserved.
+
+## Concurrent writers
+
+Multiple MCP processes on the same machine can share one local memory root. Each write, patch, move or delete takes the SQLite writer lock **before** synchronizing, reading and modifying files. An append sees the previous writer's changes. When a read needs to refresh the index, it rechecks the files under the same lock. After a 10-second wait for a writer, `WRITE_BUSY` means the operation could not start and can be retried.
+
+An explicit overwrite still replaces the destination. External editors do not participate in the lock. SQLite rollback covers the index only. A crash during a multi-file operation can leave partial changes on disk.
+
 ## Index
 
 The derived index lives at `<memory-root>/.memory-nav/index.db` (SQLite WAL + FTS5 `unicode61 remove_diacritics 2`). Hidden directories (`.` prefix) and symlinks are ignored. Before each call, `MemoryNav` incrementally checks `(mtime, size)` of `.md` files on disk and self-heals if files were added, edited or removed externally, or if `index.db` is deleted.
+
+Restart all MCP instances on the same release when upgrading. The server rebuilds an older index from Markdown on first use, including the review deadlines. No manual migration or background task is needed.

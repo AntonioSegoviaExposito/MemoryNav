@@ -1,12 +1,15 @@
 import { mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { parseNote } from './note.js';
+import { parseStoredNote } from './note.js';
+import { REVIEW_TAG, reviewDueMs } from './time.js';
 import { INDEX_DIR, isUnderSubtree, normalizeNotePath, normalizeTreePath, resolveSafePath } from './paths.js';
 import { ftsQuery, locateTerm, parseTerms, termsIn, titleStems } from './terms.js';
 
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 const SQLITE_BUSY = 5;
+const SQLITE_CORRUPT = 11;
+const SQLITE_NOTADB = 26;
 
 // bm25 weights: path, path_tokens, title, subtitle, tags, body.
 const FTS_WEIGHTS = '0.0, 4.0, 12.0, 6.0, 10.0, 1.0';
@@ -46,11 +49,18 @@ function noteFilters({ prefix, tags = [] }) {
     params.push(prefix, `${escapeLike(prefix)}/%`);
   }
   for (const tag of tags) {
+    if (tag === REVIEW_TAG) {
+      clauses.push('n.review_due_ms < ?');
+      params.push(Date.now());
+      continue;
+    }
     clauses.push('EXISTS (SELECT 1 FROM note_tags nt WHERE nt.path = n.path AND nt.tag = ?)');
     params.push(tag);
   }
   return { clauses, params };
 }
+
+const META = 'n.path, n.title, n.subtitle, n.tags_json, n.status, n.updated, n.review_due_ms';
 
 function toMeta(row) {
   return {
@@ -59,6 +69,8 @@ function toMeta(row) {
     subtitle: row.subtitle,
     tags: JSON.parse(row.tags_json),
     status: row.status ?? '',
+    updated: row.updated,
+    needsReview: row.review_due_ms < Date.now(),
   };
 }
 
@@ -117,6 +129,7 @@ export class MemoryIndex {
     this.indexDir = join(this.rootDir, INDEX_DIR);
     this.dbPath = join(this.indexDir, 'index.db');
     this.db = null;
+    this.writing = false;
     this.stmts = null;
     this.invalidFiles = new Map(); // relPath -> error message
   }
@@ -128,8 +141,8 @@ export class MemoryIndex {
       this._initDb();
     } catch (err) {
       this.close();
-      // Locked by another process, not damaged: deleting it would break that process too.
-      if (isBusy(err)) throw err;
+      // A lock or an I/O failure is not evidence that the index is corrupt.
+      if (![SQLITE_CORRUPT, SQLITE_NOTADB].includes(err.errcode & 0xff)) throw err;
       rmSync(this.dbPath, { force: true });
       rmSync(`${this.dbPath}-wal`, { force: true });
       rmSync(`${this.dbPath}-shm`, { force: true });
@@ -141,12 +154,12 @@ export class MemoryIndex {
   _initDb() {
     const db = new DatabaseSync(this.dbPath);
     this.db = db;
-    db.exec('PRAGMA busy_timeout = 5000; PRAGMA synchronous = NORMAL;');
+    db.exec('PRAGMA busy_timeout = 10000; PRAGMA synchronous = NORMAL;');
     enableWal(db);
 
     const isCurrent = () => db.prepare('PRAGMA user_version').get().user_version === SCHEMA_VERSION;
     if (!isCurrent()) {
-      this._tx(() => {
+      this.withWrite(() => {
         // Another process may have created it while this one waited.
         if (!isCurrent()) this._createSchema();
       });
@@ -168,11 +181,15 @@ export class MemoryIndex {
         tags_json TEXT NOT NULL,
         related_json TEXT NOT NULL,
         status TEXT,
+        updated TEXT NOT NULL,
+        review_due_ms INTEGER NOT NULL,
         body TEXT NOT NULL,
         char_count INTEGER NOT NULL,
         mtime_ms REAL NOT NULL,
         size INTEGER NOT NULL
       );
+
+      CREATE INDEX idx_notes_review_due ON notes(review_due_ms);
 
       CREATE TABLE note_tags (
         path TEXT NOT NULL,
@@ -207,10 +224,10 @@ export class MemoryIndex {
     this.stmts = {
       allMeta: db.prepare('SELECT path, mtime_ms, size FROM notes'),
       selectRowid: db.prepare('SELECT rowid FROM notes WHERE path = ?'),
-      getNote: db.prepare('SELECT path, title, subtitle, tags_json, status FROM notes WHERE path = ?'),
+      getNote: db.prepare(`SELECT ${META} FROM notes n WHERE path = ?`),
       insertNote: db.prepare(`
-        INSERT INTO notes (path, title, subtitle, tags_json, related_json, status, body, char_count, mtime_ms, size)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO notes (path, title, subtitle, tags_json, related_json, status, updated, review_due_ms, body, char_count, mtime_ms, size)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `),
       deleteNote: db.prepare('DELETE FROM notes WHERE path = ?'),
       insertFts: db.prepare(`
@@ -223,7 +240,7 @@ export class MemoryIndex {
       insertLink: db.prepare('INSERT OR IGNORE INTO note_links (from_path, to_path) VALUES (?, ?)'),
       deleteLinksFrom: db.prepare('DELETE FROM note_links WHERE from_path = ?'),
       selectBacklinks: db.prepare(`
-        SELECT n.path, n.title, n.subtitle, n.tags_json, n.status
+        SELECT ${META}
         FROM note_links l
         JOIN notes n ON n.path = l.from_path
         WHERE l.to_path = ?
@@ -249,9 +266,21 @@ export class MemoryIndex {
     }
   }
 
-  _tx(fn) {
+  /**
+   * One writer per root, including the filesystem read/modify/write cycle.
+   * Synchronous helpers join the caller's transaction. A rollback only
+   * affects SQLite, so always reconcile with Markdown on the next call.
+   */
+  withWrite(fn) {
+    if (this.writing) return fn();
     const db = this.open();
-    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.exec('BEGIN IMMEDIATE');
+    } catch (err) {
+      if (isBusy(err)) throw new Error('WRITE_BUSY Another process is writing to this memory. Retry the operation.', { cause: err });
+      throw err;
+    }
+    this.writing = true;
     try {
       const res = fn();
       db.exec('COMMIT');
@@ -263,6 +292,8 @@ export class MemoryIndex {
         // Ignore rollback failure.
       }
       throw err;
+    } finally {
+      this.writing = false;
     }
   }
 
@@ -276,7 +307,8 @@ export class MemoryIndex {
     this.stmts.deleteNote.run(path);
   }
 
-  _upsertRow({ path, title, subtitle, tags, related, status, body, mtimeMs, size }) {
+  _upsertRow(record) {
+    const { path, title, subtitle, tags, related, status, body, mtimeMs, size } = record;
     this._removeRow(path);
     const info = this.stmts.insertNote.run(
       path,
@@ -285,6 +317,8 @@ export class MemoryIndex {
       JSON.stringify(tags),
       JSON.stringify(related),
       status || null,
+      record.updated,
+      reviewDueMs(record),
       body,
       body.length,
       mtimeMs,
@@ -309,14 +343,14 @@ export class MemoryIndex {
   }
 
   upsertOne(record) {
-    this._tx(() => {
+    this.withWrite(() => {
       this.invalidFiles.delete(`${record.path}.md`);
       this._upsertRow(record);
     });
   }
 
   removeOne(path) {
-    this._tx(() => {
+    this.withWrite(() => {
       this.invalidFiles.delete(`${path}.md`);
       this._removeRow(path);
     });
@@ -359,6 +393,7 @@ export class MemoryIndex {
             diskFiles.set(canonical, {
               fullPath: absEntry,
               relFile: relEntry,
+              birthtimeMs: st.birthtimeMs,
               mtimeMs: st.mtimeMs,
               size: st.size,
             });
@@ -391,11 +426,17 @@ export class MemoryIndex {
       }
     }
 
+    // A read-only call can scan without blocking writers. If a write is
+    // needed, discard the unlocked scan: a writer may have committed since.
+    if (!this.writing && (toRemove.length || toParse.length)) {
+      return this.withWrite(() => this.sync());
+    }
+
     const parsedUpdates = [];
     for (const item of toParse) {
       try {
         const raw = readFileSync(item.fullPath, 'utf-8');
-        const note = parseNote(raw);
+        const note = parseStoredNote(raw, item);
         parsedUpdates.push({
           path: item.path,
           ...note,
@@ -410,12 +451,8 @@ export class MemoryIndex {
 
     this.invalidFiles = nextInvalid;
 
-    if (toRemove.length > 0 || parsedUpdates.length > 0) {
-      this._tx(() => {
-        for (const path of toRemove) this._removeRow(path);
-        for (const rec of parsedUpdates) this._upsertRow(rec);
-      });
-    }
+    for (const path of toRemove) this._removeRow(path);
+    for (const rec of parsedUpdates) this._upsertRow(rec);
   }
 
   /** Indexed metadata of a note, or null. */
@@ -448,7 +485,7 @@ export class MemoryIndex {
     const { clauses, params } = noteFilters({ prefix: normalizeTreePath(prefix), tags });
     const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
     const sql = `
-      SELECT n.path, n.title, n.subtitle, n.tags_json, n.related_json, n.status
+      SELECT ${META}, n.related_json
       FROM notes n
       ${where}
       ORDER BY n.path ASC
@@ -459,8 +496,8 @@ export class MemoryIndex {
   /** Cards of every project: the notes at the root of the tree. */
   listProjects() {
     return this.open().prepare(`
-      SELECT path, title, subtitle, tags_json, status
-      FROM notes
+      SELECT ${META}
+      FROM notes n
       WHERE path NOT LIKE '%/%'
       ORDER BY path
     `).all().map(toMeta);
@@ -469,23 +506,18 @@ export class MemoryIndex {
   /** List tags with occurrence counts (optionally scoped to `prefix`). */
   listTags({ prefix = '', limit = 30 } = {}) {
     const db = this.open();
-    const normPrefix = normalizeTreePath(prefix);
-    const params = [];
-    let where = '';
-    if (normPrefix) {
-      where = `WHERE (nt.path = ? OR nt.path LIKE ? ESCAPE '\\')`;
-      params.push(normPrefix, `${escapeLike(normPrefix)}/%`);
-    }
-    params.push(limit);
-
+    const { clauses, params } = noteFilters({ prefix: normalizeTreePath(prefix) });
+    const where = clauses.length ? 'WHERE ' + clauses.join(' AND ') : '';
     return db.prepare(`
-      SELECT nt.tag, COUNT(*) AS count
-      FROM note_tags nt
-      ${where}
-      GROUP BY nt.tag
-      ORDER BY count DESC, nt.tag ASC
+      SELECT tag, COUNT(*) AS count FROM (
+        SELECT n.tag FROM note_tags n ${where}
+        UNION ALL
+        SELECT ? FROM notes n ${where} ${where ? 'AND' : 'WHERE'} n.review_due_ms < ?
+      )
+      GROUP BY tag
+      ORDER BY count DESC, tag ASC
       LIMIT ?
-    `).all(...params).map(r => ({ tag: r.tag, count: Number(r.count) }));
+    `).all(...params, REVIEW_TAG, ...params, Date.now(), limit).map(r => ({ tag: r.tag, count: Number(r.count) }));
   }
 
   /**
@@ -557,7 +589,7 @@ export class MemoryIndex {
     }
     order.push(`bm25(notes_fts, ${FTS_WEIGHTS})`, 'n.path');
     return this.db.prepare(`
-      SELECT n.path, n.title, n.subtitle, n.tags_json, n.status, n.body
+      SELECT ${META}, n.body
       ${from}
       ORDER BY ${order.join(', ')}
       LIMIT ? OFFSET ?
@@ -633,7 +665,7 @@ export class MemoryIndex {
   _scan(mode, { scope, prefix, tags, limit, offset }, find) {
     const { clauses, params } = noteFilters({ prefix, tags });
     const rows = this.db.prepare(`
-      SELECT n.path, n.title, n.subtitle, n.tags_json, n.status, n.body
+      SELECT ${META}, n.body
       FROM notes n
       ${clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''}
     `).all(...params);
@@ -679,7 +711,7 @@ export class MemoryIndex {
     this.open();
     const { clauses, params } = noteFilters({ prefix });
     const found = this.db.prepare(`
-      SELECT n.path, n.title, n.subtitle, n.tags_json, n.status
+      SELECT ${META}
       FROM notes n
       WHERE n.char_count = ? AND n.body = ? AND n.path <> ? AND n.status IS NOT 'superseded' AND ${clauses.join(' AND ')}
       ORDER BY n.path

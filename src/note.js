@@ -1,12 +1,12 @@
 import { normalizeNotePath } from './paths.js';
+import { recoverTimes, REVIEW_TAG } from './time.js';
 
 export const STATUSES = ['draft', 'accepted', 'superseded'];
 
-const KNOWN_FIELDS = new Set(['title', 'subtitle', 'tags', 'related', 'status', 'source', 'created', 'updated', 'forced']);
-
-export function nowTimestamp() {
-  return new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
-}
+const KNOWN_FIELDS = new Set([
+  'title', 'subtitle', 'tags', 'related', 'status', 'source', 'created', 'updated', 'forced',
+  'createdEstimated', REVIEW_TAG,
+]);
 
 export class NoteFormatError extends Error {
   constructor(message) {
@@ -147,10 +147,7 @@ export function normalizeStatus(value) {
   return status;
 }
 
-/**
- * Parse strict MemoryNav `.md` note content into
- * `{ title, subtitle, tags, related, status, source, created, updated, forced, extra, body }`.
- */
+/** Parse MemoryNav Markdown without consulting the filesystem or clock. */
 export function parseNote(rawMarkdown) {
   if (typeof rawMarkdown !== 'string') {
     throw new NoteFormatError('Note content must be a string.');
@@ -170,7 +167,7 @@ export function parseNote(rawMarkdown) {
     : typeof fields.tags === 'string' && fields.tags
       ? fields.tags.split(',')
       : [];
-  const tags = normalizeTags(rawTags);
+  const tags = normalizeTags(rawTags).filter(tag => tag !== REVIEW_TAG);
 
   let related = [];
   if (fields.related !== undefined) {
@@ -199,10 +196,20 @@ export function parseNote(rawMarkdown) {
     source: textField(fields.source),
     created: textField(fields.created),
     updated: textField(fields.updated),
+    createdEstimated: fields.createdEstimated === 'true',
+    pendingReview: fields[REVIEW_TAG] === 'true',
     forced: textField(fields.forced),
     extra,
     body: (match[2] ?? '').trim(),
   };
+}
+
+/** Use the same date recovery for direct reads and indexing. Keep legacy date verbatim. */
+export function parseStoredNote(raw, stat) {
+  const note = parseNote(raw);
+  const legacyDate = note.extra.match(/^date:[ \t]*(.+)$/m)?.[1];
+  const times = recoverTimes({ ...note, legacyDate: unquoteYamlScalar(legacyDate ?? '') }, stat);
+  return { ...note, ...times };
 }
 
 /** Serialize the fields returned by `parseNote` into canonical `.md` text. */
@@ -215,6 +222,8 @@ export function serializeNote({
   source = '',
   created = '',
   updated = '',
+  createdEstimated = false,
+  pendingReview = false,
   forced = '',
   extra = '',
   body,
@@ -238,6 +247,8 @@ export function serializeNote({
   if (source) header.push(`source: ${JSON.stringify(cleanSingleLine(source))}`);
   if (created) header.push(`created: ${cleanSingleLine(created)}`);
   if (updated) header.push(`updated: ${cleanSingleLine(updated)}`);
+  if (createdEstimated) header.push('createdEstimated: true');
+  if (pendingReview) header.push(`${REVIEW_TAG}: true`);
   if (forced) header.push(`forced: ${JSON.stringify(cleanSingleLine(forced))}`);
   if (extra) header.push(extra);
   header.push('---');
