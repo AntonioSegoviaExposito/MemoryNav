@@ -71,6 +71,28 @@ test('independent MCP processes preserve every acknowledged append and link chan
   }
 });
 
+test('concurrent linking and retirement cannot both succeed over MCP', async t => {
+  const { root, store } = fixture(t);
+  const from = 'shared/guide';
+  store.write({ ...seed, path: from, title: 'Guide', content: 'A reader.' });
+  const clients = ['link', 'retire'].map(name => new Client({ name, version: '1' }));
+  t.after(() => Promise.all(clients.map(client => client.close())));
+  await Promise.all(clients.map(client => client.connect(
+    new StdioClientTransport({ command: process.execPath, args: [server, root] }),
+  )));
+  const [link, retire] = await Promise.all([
+    clients[0].callTool({ name: 'memory_patch', arguments: { path: from, related: [path] } }),
+    clients[1].callTool({ name: 'memory_patch', arguments: { path, status: 'superseded' } }),
+  ]);
+  const [failed, saved] = link.isError ? [link, retire] : [retire, link];
+  assert.equal(failed.isError, true);
+  assert.match(failed.content[0].text, link.isError ? /^ERR TARGET_SUPERSEDED/ : /^ERR ACTIVE_BACKLINKS/);
+  assert.match(saved.content[0].text, /^PATCHED/);
+  const target = store.read({ path, allLinks: true });
+  assert.equal(target.includes('Status: superseded'), Boolean(link.isError));
+  assert.equal(target.includes('<- ' + from), Boolean(retire.isError));
+});
+
 test('busy timeout is retryable, and the lock is released when a writer dies', async t => {
   const { root, store } = fixture(t);
   const child = spawn(process.execPath, ['--input-type=module', '-e', `

@@ -505,17 +505,38 @@ export class MemoryStore {
     return out.join('\n');
   }
 
-  _ensureRelatedTargetsExist(selfPath, relatedPaths) {
+  _ensureNoActiveBacklinks(path) {
+    const active = this.index.getBacklinks(path).filter(n => n.status !== 'superseded');
+    if (!active.length) return;
+    const shown = active.slice(0, MAX_LINKS).map(n => `  <- ${n.path}`);
+    if (shown.length < active.length) {
+      shown.push(`  … and ${active.length - shown.length} more (memory_read "${path}" with allLinks: true)`);
+    }
+    throw new Error([
+      `ACTIVE_BACKLINKS "${path}" has ${active.length} active backlink(s). Nothing was changed.`,
+      ...shown,
+      'Use memory_patch on each active source to remove or redirect the link in `related`, then retry.',
+    ].join('\n'));
+  }
+
+  _ensureValidLinks(selfPath, relatedPaths, status, previousStatus) {
     for (const target of relatedPaths) {
       if (target === selfPath) {
         throw new Error(`Field "related" cannot reference the note itself ("${selfPath}").`);
       }
-      if (!this.index.hasNote(target)) {
+      const note = this.index.getNote(target);
+      if (!note) {
         throw new Error(`Related note "${target}" does not exist. Verify the path with memory_search or create "${target}" first.`);
       }
       if (!canLink(selfPath, target)) {
         throw new Error(`Related note "${target}" belongs to another project. "${selfPath}" can only link notes of "${projectOf(selfPath)}" or "${SHARED}".`);
       }
+      if (note.status === 'superseded') {
+        throw new Error(`TARGET_SUPERSEDED "${selfPath}" cannot link to "${target}" (superseded). Nothing was saved. Use memory_read on "${target}" to find a current replacement or remove it from \`related\`.`);
+      }
+    }
+    if (status === 'superseded' && previousStatus !== 'superseded') {
+      this._ensureNoActiveBacklinks(selfPath);
     }
   }
 
@@ -532,7 +553,6 @@ export class MemoryStore {
     status,
     source,
     content,
-    overwrite = false,
     confirmDistinct = false,
     newProject = false,
     force = false,
@@ -540,10 +560,10 @@ export class MemoryStore {
     this.index.sync();
     const normPath = normalizeNotePath(path);
     const existing = this.index.getNote(normPath);
-    if (existing && !overwrite) {
-      throw new Error(`PATH_EXISTS "${normPath}" already exists (${existing.title} — ${existing.subtitle}). The note was NOT saved. Read it with memory_read and update it with memory_patch, or pass overwrite: true to replace it completely.`);
+    if (existing) {
+      throw new Error(`PATH_EXISTS "${normPath}" already exists (${existing.title} — ${existing.subtitle}). The note was NOT saved. Read it with memory_read and update it with memory_patch. Use \`content\` to replace the entire body.`);
     }
-    if (!existing && existsSync(noteFilePath(this.rootDir, normPath))) {
+    if (existsSync(noteFilePath(this.rootDir, normPath))) {
       throw this._unindexedFileError(normPath);
     }
     const project = projectOf(normPath);
@@ -551,7 +571,7 @@ export class MemoryStore {
       this._requireProject(normPath);
     } else if (project !== SHARED && isReservedName(project)) {
       throw new Error(`"${project}" is reserved: rules for every project go in "${SHARED}/".`);
-    } else if (!existing && project !== SHARED && !newProject) {
+    } else if (project !== SHARED && !newProject) {
       throw new Error([
         `NEW_PROJECT "${project}" was NOT saved: a note at the root is the card of a project.`,
         this._projectList(),
@@ -574,17 +594,15 @@ export class MemoryStore {
       body: cleanBody,
       force,
     });
-    this._ensureRelatedTargetsExist(normPath, normRelated);
+    const nextStatus = normalizeStatus(status);
+    this._ensureValidLinks(normPath, normRelated, nextStatus);
 
-    const similar = [];
-    if (!existing) {
-      const candidate = { path: normPath, title: cleanTitle, tags: normTags, body: cleanBody };
-      similar.push(...this.index.findSimilar({ ...candidate, prefix: project }));
-      if (project !== SHARED) {
-        // A project may override a shared rule under the same title: only a plain copy is a duplicate.
-        similar.push(...this.index.findSimilar({ ...candidate, prefix: SHARED })
-          .map(s => (s.duplicate === IDENTICAL_CONTENT ? s : { ...s, duplicate: undefined })));
-      }
+    const candidate = { path: normPath, title: cleanTitle, tags: normTags, body: cleanBody };
+    const similar = this.index.findSimilar({ ...candidate, prefix: project });
+    if (project !== SHARED) {
+      // A project may override a shared rule under the same title: only a plain copy is a duplicate.
+      similar.push(...this.index.findSimilar({ ...candidate, prefix: SHARED })
+        .map(s => (s.duplicate === IDENTICAL_CONTENT ? s : { ...s, duplicate: undefined })));
     }
     const duplicates = similar.filter(s => s.duplicate);
     if (duplicates.length > 0 && !confirmDistinct) {
@@ -595,33 +613,31 @@ export class MemoryStore {
       ].join('\n'));
     }
 
-    const previous = existing ? this._load(normPath) : null;
     const note = {
       title: cleanTitle,
       subtitle: cleanSubtitle,
       tags: normTags,
       related: normRelated,
-      status: normalizeStatus(status),
+      status: nextStatus,
       source: cleanSingleLine(source),
-      ...editTimes(previous),
+      ...editTimes(),
       forced: warnings.join('; '),
-      extra: previous ? previous.extra : '',
       body: cleanBody,
     };
     try {
-      this._save(normPath, note, existing ? atomicWrite : exclusiveWrite);
+      this._save(normPath, note, exclusiveWrite);
     } catch (err) {
       if (err.code === 'EEXIST') throw this._unindexedFileError(normPath);
       throw err;
     }
 
     const out = [
-      `${existing ? 'UPDATED' : 'CREATED'} ${normPath}  ·  ${cleanBody.length} chars  ·  [${displayTags(normTags, note.pendingReview).join(', ')}]${statusMark(note)}`,
+      `CREATED ${normPath}  ·  ${cleanBody.length} chars  ·  [${displayTags(normTags, note.pendingReview).join(', ')}]${statusMark(note)}`,
     ];
     if (warnings.length > 0) {
       out.push(`WARN saved with force=true: ${warnings.join('; ')}`);
     }
-    const suggestions = similar.filter(s => !s.duplicate);
+    const suggestions = similar.filter(s => !s.duplicate && s.status !== 'superseded');
     if (suggestions.length > 0) {
       out.push('', 'SIMILAR EXISTING NOTES (consider merging or linking via `related` if redundant):');
       out.push(...suggestions.map(s => `  - ${describeNote(s)}`));
@@ -643,6 +659,7 @@ export class MemoryStore {
     related,
     status,
     source,
+    content,
     oldText,
     newText,
     append,
@@ -656,6 +673,13 @@ export class MemoryStore {
     }
     const existing = this._load(normPath);
 
+    if ((oldText === undefined) !== (newText === undefined)) {
+      throw new Error('Pass "oldText" and "newText" together (use newText: "" to delete the matched text).');
+    }
+    const bodyEdits = [content, oldText, append].filter(value => value !== undefined).length;
+    if (bodyEdits > 1) {
+      throw new Error('Choose one body edit: "content" to replace the body, "oldText"+"newText" to edit a passage, or "append" to add text.');
+    }
     const hasMutation =
       title !== undefined ||
       subtitle !== undefined ||
@@ -665,20 +689,13 @@ export class MemoryStore {
       related !== undefined ||
       status !== undefined ||
       source !== undefined ||
-      oldText !== undefined ||
-      append !== undefined;
+      bodyEdits === 1;
 
     if (!hasMutation && verified !== true) {
       throw new Error('No changes specified in memory_patch.');
     }
     if (tags !== undefined && (addTags?.length || removeTags?.length)) {
       throw new Error('Pass either "tags" (replace all) or "addTags"/"removeTags", not both.');
-    }
-    if (oldText !== undefined && append !== undefined) {
-      throw new Error('Pass either "oldText"+"newText" or "append", not both.');
-    }
-    if (oldText !== undefined && newText === undefined) {
-      throw new Error('"newText" is required when "oldText" is provided (pass "" to delete matched text).');
     }
 
     const nextTitle = title !== undefined ? cleanSingleLine(title) : existing.title;
@@ -698,7 +715,9 @@ export class MemoryStore {
     const nextRelated = related !== undefined ? normalizeRelated(related) : existing.related;
 
     let nextBody = existing.body;
-    if (oldText !== undefined) {
+    if (content !== undefined) {
+      nextBody = String(content ?? '').replace(/\r\n/g, '\n').trim();
+    } else if (oldText !== undefined) {
       const normOld = String(oldText).replace(/\r\n/g, '\n');
       const normNew = String(newText).replace(/\r\n/g, '\n');
       if (!normOld) {
@@ -736,7 +755,8 @@ export class MemoryStore {
       body: nextBody,
       force,
     });
-    this._ensureRelatedTargetsExist(normPath, nextRelated);
+    const nextStatus = status !== undefined ? normalizeStatus(status) : existing.status;
+    this._ensureValidLinks(normPath, nextRelated, nextStatus, existing.status);
 
     const note = {
       ...existing,
@@ -744,7 +764,7 @@ export class MemoryStore {
       subtitle: nextSubtitle,
       tags: nextTags,
       related: nextRelated,
-      status: status !== undefined ? normalizeStatus(status) : existing.status,
+      status: nextStatus,
       source: source !== undefined ? cleanSingleLine(source) : existing.source,
       ...editTimes(existing, verified === true),
       forced: warnings.join('; '),
@@ -765,7 +785,7 @@ export class MemoryStore {
     return this.index.withWrite(() => this._move(args));
   }
 
-  _move({ from, to, kind = 'auto', overwrite = false } = {}) {
+  _move({ from, to, kind = 'auto' } = {}) {
     this.index.sync();
     const src = normalizeNotePath(from);
     const dst = normalizeNotePath(to);
@@ -804,15 +824,13 @@ export class MemoryStore {
 
     if (resolvedKind === 'note') {
       const pathMap = new Map([[src, dst]]);
-      this._ensureLinksStayInside(pathMap);
       const srcFile = noteFilePath(this.rootDir, src);
       const dstFile = noteFilePath(this.rootDir, dst);
       if (isOccupied(dstFile, srcFile)) {
         if (!this.index.hasNote(dst)) throw this._unindexedFileError(dst);
-        if (!overwrite) {
-          throw new Error(`Destination note "${dst}" already exists. Pass overwrite: true to replace it.`);
-        }
+        throw new Error(`PATH_EXISTS Destination note "${dst}" already exists. Nothing was moved. Choose a free path or edit the destination with memory_patch.`);
       }
+      this._ensureMoveLinks(pathMap);
       mkdirSync(dirname(dstFile), { recursive: true });
       renameSync(srcFile, dstFile);
       pruneEmptyParents(this.rootDir, dirname(src));
@@ -840,7 +858,7 @@ export class MemoryStore {
     for (const n of folderNotes) {
       pathMap.set(n.path, `${dst}${n.path.slice(src.length)}`);
     }
-    this._ensureLinksStayInside(pathMap);
+    this._ensureMoveLinks(pathMap);
 
     mkdirSync(dirname(dstDir), { recursive: true });
     renameSync(srcDir, dstDir);
@@ -864,6 +882,7 @@ export class MemoryStore {
     }
 
     const pathMap = new Map(this.index.listNotes({ prefix: src }).map(n => [n.path, `${dst}${n.path.slice(src.length)}`]));
+    this._ensureMoveLinks(pathMap);
     if (hasFolder) renameSync(folder[0], folder[1]);
     renameSync(card[0], card[1]);
 
@@ -872,10 +891,17 @@ export class MemoryStore {
     return `MOVED PROJECT ${src} -> ${dst}  ·  ${pathMap.size} note(s)`;
   }
 
-  /** Reject a move that would leave `related` links between two projects. */
-  _ensureLinksStayInside(pathMap) {
+  /** Check before renaming: a rollback of the index cannot undo a filesystem move. */
+  _ensureMoveLinks(pathMap) {
     const after = path => pathMap.get(path) ?? path;
-    const crossing = this.index.listNotes().flatMap(n => n.related
+    const notes = this.index.listNotes();
+    for (const n of notes) {
+      if (n.status !== 'superseded' || !pathMap.has(n.path)) continue;
+      // Old links will be rewritten. External edits may have left dangling links to the new path.
+      this._ensureNoActiveBacklinks(n.path);
+      this._ensureNoActiveBacklinks(after(n.path));
+    }
+    const crossing = notes.flatMap(n => n.related
       .filter(rel => (pathMap.has(n.path) || pathMap.has(rel)) && !canLink(after(n.path), after(rel)))
       .map(rel => `  ${n.path} -> ${rel}`));
     if (crossing.length === 0) return;

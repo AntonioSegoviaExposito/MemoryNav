@@ -73,7 +73,7 @@ test('review is dynamic and filterable in all modes, with no write on read', t =
   assert.equal(readFileSync(file, 'utf8'), original);
 });
 
-test('only verified: true clears a pending reminder, including after overwrites and index rebuilds', t => {
+test('only verified: true clears a pending reminder, including after body replacements and index rebuilds', t => {
   const { root, store, at } = fixture(t);
   store.write(rule);
   const file = join(root, path + '.md');
@@ -87,7 +87,7 @@ test('only verified: true clears a pending reminder, including after overwrites 
   store.patch({ path, append: 'More text.' });
   assert.match(store.read({ path }), /NEEDS VERIFICATION/);
   assert.match(raw(), /^needs-verify: true$/m);
-  store.write({ ...rule, overwrite: true });
+  store.patch({ path, content: rule.content });
   assert.equal(parseNote(raw()).tags.length, 6);
   store.close();
   rmSync(store.index.dbPath);

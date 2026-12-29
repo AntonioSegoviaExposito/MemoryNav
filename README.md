@@ -47,10 +47,22 @@ Clients using the `mcpServers` format (oh-my-pi, Claude Desktop, Cursor, …):
 | `memory_browse` | Automatic tree index by `path`, `depth` and optional `tags`: subfolders with note counts, notes (`path · title — subtitle [tags]`), and top existing tags with counts. Paged with `limit`/`offset` |
 | `memory_search` | `fts` (BM25 over every field, metadata first), `exact` (literal symbols/IDs), or `regex` (patterns) inside one project (`path`, required) plus `shared/`, filterable by `tags` and `scope`. `path: "*"` searches every project. Reports the total and pages with `limit`/`offset` |
 | `memory_read` | Read a note (full body or line range `from`/`lines`) with its parent domain rules, `related` links and `Backlinks` (five of each unless `allLinks: true`) |
-| `memory_write` | Create a note enforcing frontmatter, size and no-code guardrails (`force: true` overrides). Rejects existing paths (`overwrite: true`), likely duplicates (`confirmDistinct: true`) and unknown projects (`newProject: true` creates one) |
-| `memory_patch` | Edit metadata, replace a unique `oldText` with `newText`, or `append` content. Pass `verified: true` after checking a note to clear its review reminder |
-| `memory_move` | Move or rename a note or folder subtree, rewriting `related` links across the tree and pruning empty folders. Also renames a whole project |
+| `memory_write` | Create a new note at an unused path. Use `newProject: true` for a new project card |
+| `memory_patch` | Edit an existing note’s metadata or body, or both. Pass `verified: true` after checking a note to clear its review reminder |
+| `memory_move` | Move a note or folder subtree to an unused destination, rewriting `related` links across the tree and pruning empty folders. Also renames a whole project |
 | `memory_delete` | Delete a note immediately, cleaning incoming `related` references and pruning empty folders |
+
+### Editing a note
+
+Use `memory_read` first, then `memory_patch`. Include only the metadata fields that change. Choose at most one body operation per call.
+
+| Goal | Example patch |
+|---|---|
+| Edit one passage | `{"path":"ucp/payment/token","oldText":"first attempt","newText":"each attempt"}` |
+| Add a paragraph | `{"path":"ucp/payment/token","append":"Check authorization before retrying."}` |
+| Replace the full body | `{"path":"ucp/payment/token","content":"Check authorization on each attempt."}` |
+
+`content` contains just the Markdown body. A full replacement preserves links and metadata unless explicitly edited, updates `updated` and runs the usual checks. When several agents edit a note, prefer a unique text replacement or an append. Full body replacement can discard concurrent edits made since the last read.
 
 ### Projects
 
@@ -67,7 +79,7 @@ memory/
 
 - **Create one:** `memory_write` with `path: "ucp"` and `newProject: true`. Name its repositories in the subtitle: agents find their project by comparing it with the repository they work in. Without a card, a mistyped project is rejected with the list of valid ones.
 - **Search:** covers one project. Matching `shared/` rules follow in their own section, and the project wins when they disagree. Use `path: "*"` only to compare projects.
-- **Duplicates and links:** a note is compared with its own project and with exact copies in `shared/`. `related` accepts notes of the same project or of `shared/`, and moves that would link two projects are rejected.
+- **Duplicates and links:** a note is compared with its own project and with exact copies in `shared/`. `related` accepts current notes of the same project or of `shared/`, and moves that would link two projects are rejected.
 - **Rename or remove:** `memory_move` from `ucp` to `checkout` renames the card, the folder and the links. A card cannot be deleted while its project has notes.
 
 This prevents mix-ups, it is not access control: an agent can still read every project. For confidential notes, run another server with its own directory.
@@ -104,24 +116,33 @@ The subtitle states the rule and where it applies, not the topic, because search
 |----------------|---------|
 | `status` | `accepted`: team decision to respect. `draft`: not validated yet. `superseded`: history, ranked last and never blocks a new note as a duplicate |
 | `source` | Evidence behind the note (ADR, ticket, PR, meeting) |
-| `created` | Set automatically by the server (ISO-8601 UTC) when the note is created and preserved across edits and overwrites |
+| `created` | Set automatically by the server (ISO-8601 UTC) when the note is created and preserved across edits and moves |
 | `updated` | Updated automatically by the server (ISO-8601 UTC) on every `memory_write` and `memory_patch` |
 | `createdEstimated` | Set to `true` when the original creation time had to be estimated |
 | `needs-verify` | Set to `true` when saving a pending reminder that could otherwise be lost, for example when editing an overdue note |
 | `forced` | Written by the server when a note was saved with `force: true`, with the reason. Removed once the note complies |
 
-Any other frontmatter field is kept as it is when a note is patched, moved or overwritten.
+Any other frontmatter field is kept as it is when a note is patched or moved.
 
-By default, `memory_write` and `memory_patch` reject and **do not save** notes that break any guardrail unless `force: true` is passed:
+The following content and size checks on `memory_write` and `memory_patch` can be overridden with `force: true`:
 
 - **Body length:** max `10,000` characters (instructs the agent to summarize essential facts and retry).
 - **No source code:** blocks fenced programming language blocks (`js`, `ts`, `java`, `py`, `sql`, `bash`, …) and pasted code syntax while allowing inline `` `ClassName#method` `` references, ```` ```text ```` ASCII diagrams and ```` ```mermaid ```` diagrams.
 - **Metadata limits:** `title` ≤ `80` chars, `subtitle` ≤ `160` chars, `1–6` tags (auto-normalized to ASCII `kebab-case`), `0–5` `related` paths to existing notes.
 
-`memory_write` also protects what is already stored. `force` does not skip these checks, each one has its own parameter:
+These protections remain in effect even with `force: true`.
 
-- **No silent replacement:** an existing path is rejected unless `overwrite: true`. A file on disk that is not a valid note is never replaced.
-- **No duplicates:** a new note with the same body as another one, or nearly the same title in the same folder subtree or with two shared tags, within its project, is rejected unless `confirmDistinct: true`.
+- **Occupied paths** — `memory_write` and `memory_move` always reject an occupied destination, including a file that cannot be indexed. Use `memory_patch` for an existing note.
+- **Duplicates** — A new note with the same body as another one, or nearly the same title in the same folder subtree or with two shared tags, within its project, is rejected unless `confirmDistinct: true`.
+
+## Retiring a note
+
+An active note is any note without `status: superseded`, including drafts and notes with no status. Two checks run under the writer lock before any files change. Both checks apply even with `force: true`.
+
+- **`TARGET_SUPERSEDED`** — A write or patch cannot save a `related` list containing a historical note. This includes reactivating an old note. Read the named target and replace or remove the stale path. Existing Markdown is never repaired automatically on read.
+- **`ACTIVE_BACKLINKS`** — A note cannot become historical while any active note links to it. This also protects moves that would redirect active links to a historical note. The error shows the count and up to five source paths. The check covers all sources, including other projects that use a shared note.
+
+Create the replacement notes first. Call `memory_read` on the old note with `allLinks: true`. For each active source, use `memory_patch` to replace its full `related` list, keeping unrelated links and selecting the appropriate replacement or dropping the obsolete link. Then set the old note's status to `superseded`. If another agent added a reference in the meantime, repair it and retry.
 
 ## Dates and review reminders
 
@@ -133,7 +154,7 @@ New notes start with no review required. Once **more than six calendar months** 
 2. Read the note and check its claims against current evidence before using them.
 3. Confirm with `memory_patch` and `{"path":"ucp/pago/token","verified":true}`. This can accompany a correction. It clears the reminder and refreshes `updated`, starting a new six-month window. The command does not store a `verified` field or approve a draft.
 
-Before the deadline, ordinary edits refresh `updated` and move the deadline. Once the reminder is active, **only an explicit confirmation clears it**. An edit or overwrite keeps it pending in the Markdown header so it survives index rebuilds. Reads never rewrite Markdown. Adding or removing the reserved tag manually through the MCP is rejected.
+Before the deadline, ordinary edits refresh `updated` and move the deadline. Once the reminder is active, **only an explicit confirmation clears it**. An edit keeps it pending in the Markdown header so it survives index rebuilds. Reads never rewrite Markdown. Adding or removing the reserved tag manually through the MCP is rejected.
 
 Missing, invalid, future or inconsistent timestamps are recovered in memory and repaired on the next save. An unambiguous legacy `date` can supply the creation time. The server uses the remaining valid timestamps and file times for estimates. If neither timestamp is reliable or the dates are reversed, the note needs review. Other frontmatter is preserved.
 
@@ -141,7 +162,7 @@ Missing, invalid, future or inconsistent timestamps are recovered in memory and 
 
 Multiple MCP processes on the same machine can share one local memory root. Each write, patch, move or delete takes the SQLite writer lock **before** synchronizing, reading and modifying files. An append sees the previous writer's changes. When a read needs to refresh the index, it rechecks the files under the same lock. After a 10-second wait for a writer, `WRITE_BUSY` means the operation could not start and can be retried.
 
-An explicit overwrite still replaces the destination. External editors do not participate in the lock. SQLite rollback covers the index only. A crash during a multi-file operation can leave partial changes on disk.
+External editors do not participate in the lock. SQLite rollback covers the index only. A crash during a multi-file operation can leave partial changes on disk.
 
 ## Index
 

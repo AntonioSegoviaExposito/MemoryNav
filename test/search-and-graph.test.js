@@ -150,6 +150,7 @@ test('hits and reads show the parent domain note', () => {
 
 test('superseded notes rank last and are marked in every mode', () => {
   withSeededStore(store => {
+    store.patch({ path: 'ucp/pago', related: [] });
     store.patch({ path: 'ucp/pago/token', status: 'superseded', source: 'ADR-042' });
     for (const args of [{ query: 'Google Pay' }, { query: 'Google Pay', mode: 'exact' }, { query: 'google.pay', mode: 'regex' }]) {
       const out = store.search({ ...args, path: 'ucp' });
@@ -160,15 +161,81 @@ test('superseded notes rank last and are marked in every mode', () => {
   });
 });
 
+test('write and patch reject historical targets even with force', () => {
+  withSeededStore((store, dir) => {
+    store.patch({ path: 'ucp/pago', status: 'superseded' });
+    const path = 'ucp/flujo/complete';
+    const file = join(dir, path + '.md');
+    const original = readFileSync(file, 'utf8');
+    const note = { title: 'Old link', subtitle: 'Invalid target', tags: ['test'], content: 'New body.' };
+    const link = { related: ['ucp/pago.md'], force: true };
+    const error = /^Error: TARGET_SUPERSEDED .*ucp\/pago/;
+    assert.throws(() => store.write({ ...note, ...link, path: 'ucp/new' }), error);
+    assert.throws(() => store.patch({ ...note, ...link, path }), error);
+    assert.throws(() => store.patch({ path, ...link, append: 'Unsaved' }), error);
+    assert.equal(existsSync(join(dir, 'ucp/new.md')), false);
+    assert.equal(readFileSync(file, 'utf8'), original);
+    assert.deepEqual(store.index.getBacklinks('ucp/pago'), []);
+  });
+});
+
+test('only active backlinks block superseding a note, including links from other projects to shared', () => {
+  withSeededStore((store, dir) => {
+    const path = 'shared/rule';
+    const note = { path, title: 'Rule', subtitle: 'Shared rule', tags: ['test'], content: 'Original rule.' };
+    store.write(note);
+    for (const [from, status] of [['ucp/pago', 'draft'], ['a_b/nota', 'accepted'], ['axb/nota', undefined]]) {
+      store.patch({ path: from, status, related: [path] });
+    }
+    const file = join(dir, path + '.md');
+    const original = readFileSync(file, 'utf8');
+    const retire = { path, status: 'superseded', force: true };
+    const error = /ACTIVE_BACKLINKS [^]*shared\/rule[^]*a_b\/nota[^]*axb\/nota[^]*ucp\/pago/;
+    assert.throws(() => store.patch({ ...retire, append: 'Unsaved' }), error);
+    assert.throws(() => store.patch({ ...retire, content: 'Unsaved' }), error);
+    assert.equal(readFileSync(file, 'utf8'), original);
+
+    store.patch({ path: 'ucp/pago', status: 'superseded' });
+    store.patch({ path: 'a_b/nota', related: [] });
+    assert.throws(() => store.patch(retire), /ACTIVE_BACKLINKS [^]*axb\/nota/);
+    store.patch({ path: 'axb/nota', related: [] });
+    store.patch({ path, status: 'superseded' });
+    assert.throws(() => store.patch({ path: 'ucp/pago', status: 'draft' }), /TARGET_SUPERSEDED/);
+    store.patch({ path: 'ucp/pago', status: 'draft', related: ['ucp/pago/token'] });
+    assert.deepEqual(store.index.getBacklinks(path), []);
+  });
+});
+
+test('moves cannot redirect active links to a historical note even after an external edit', () => {
+  withSeededStore((store, dir) => {
+    const from = 'ucp/flujo/complete';
+    const to = 'ucp/legado';
+    const file = join(dir, from + '.md');
+    const historical = serializeNote({ ...parseNote(readFileSync(file, 'utf8')), status: 'superseded' });
+    writeFileSync(file, historical);
+    assert.throws(() => store.move({ from, to }), /ACTIVE_BACKLINKS [^]*ucp\/pago\/token/);
+    assert.equal(readFileSync(file, 'utf8'), historical);
+    assert.equal(existsSync(join(dir, to + '.md')), false);
+    store.patch({ path: 'ucp/pago/token', related: [] });
+    store.move({ from, to });
+    assert.equal(store.index.getNote(to).status, 'superseded');
+  });
+});
+
 test('writes and moves never replace a file by accident', () => {
   withSeededStore((store, dir) => {
     const note = { title: 'Plazo de devolución', subtitle: 'La web admite 30 días', tags: ['devoluciones'], content: 'Regla de plazo.' };
     const read = path => readFileSync(join(dir, path), 'utf-8');
 
-    // Existing note
+    // Existing note, including calls from older clients.
     const before = read('ucp/pago.md');
-    assert.throws(() => store.write({ ...note, path: 'ucp/pago' }), /PATH_EXISTS "ucp\/pago" already exists.*NOT saved.*memory_patch/);
+    const source = read('a_b/nota.md');
+    for (const options of [{}, { overwrite: true, force: true, confirmDistinct: true }]) {
+      assert.throws(() => store.write({ ...note, path: 'ucp/pago', ...options }), /PATH_EXISTS "ucp\/pago" already exists.*NOT saved.*memory_patch/);
+      assert.throws(() => store.move({ from: 'a_b/nota', to: 'ucp/pago', ...options }), /PATH_EXISTS.*already exists/);
+    }
     assert.equal(read('ucp/pago.md'), before);
+    assert.equal(read('a_b/nota.md'), source);
 
     // File that is not a valid note: rejected even with overwrite, both as write and as move target
     const legacy = '# Documento previo\nContenido anterior.';
@@ -180,15 +247,35 @@ test('writes and moves never replace a file by accident', () => {
     assert.equal(read('ucp/legado.md'), legacy);
     assert.equal(existsSync(join(dir, 'a_b/nota.md')), true);
 
-    // Explicit overwrite replaces the note and keeps foreign metadata
-    writeFileSync(join(dir, 'ucp/pago.md'), before.replace('---\n', '---\nowner: ana\n'));
-    assert.match(store.write({ ...note, path: 'ucp/pago', overwrite: true }), /UPDATED ucp\/pago/);
-    assert.match(read('ucp/pago.md'), /owner: ana/);
-    assert.match(read('ucp/pago.md'), /Regla de plazo\./);
-
     // A case-only rename is not a collision with itself
     store.move({ from: 'axb/nota', to: 'axb/Nota' });
     assert.deepEqual(readdirSync(join(dir, 'axb')), ['Nota.md']);
+  });
+});
+
+test('patch content replaces only the body, reindexes it and rejects conflicting or invalid edits', () => {
+  withSeededStore((store, dir) => {
+    const path = 'ucp/pago';
+    const file = join(dir, path + '.md');
+    const before = readFileSync(file, 'utf8').replace('---\n', '---\nowner: ana\nstatus: draft\nsource: ADR-42\n');
+    writeFileSync(file, before);
+    const content = '  Nueva regla.\r\nSegundo párrafo.  ';
+    const replace = { path, content };
+    for (const edit of [{ append: 'More' }, { oldText: 'Google', newText: 'Other' }]) {
+      assert.throws(() => store.patch({ ...replace, ...edit, force: true }), /Choose one body edit/);
+    }
+    for (const edit of [{ newText: 'Alone' }, { oldText: 'Google' }]) {
+      assert.throws(() => store.patch({ ...replace, ...edit }), /"oldText" and "newText" together/);
+    }
+    assert.throws(() => store.patch({ path, content: ' ', force: true }), /cannot be empty/);
+    assert.throws(() => store.patch({ path, content: '```ts\nexport const x = 42;\n```' }), /Code is not allowed/);
+    assert.equal(readFileSync(file, 'utf8'), before);
+    assert.match(store.patch(replace), /^PATCHED ucp\/pago/);
+    const after = parseNote(readFileSync(file, 'utf8'));
+    assert.deepEqual(after, { ...parseNote(before), body: 'Nueva regla.\nSegundo párrafo.', updated: after.updated });
+    assert.deepEqual(hitPaths(store.search({ path: 'ucp', query: 'Segundo párrafo' })), [path]);
+    assert.deepEqual(hitPaths(store.search({ path: 'ucp', query: 'Actualmente solo se soporta', mode: 'exact' })), []);
+    assert.deepEqual(store.index.getBacklinks('ucp/pago/token').map(n => n.path), [path]);
   });
 });
 
@@ -237,6 +324,8 @@ test('responses stay bounded and say what they leave out', () => {
     assert.equal(read.match(/  <- /g).length, 5);
     assert.match(read, /… and 55 more \(pass allLinks: true/);
     assert.equal(store.read({ path: 'ucp/hub', allLinks: true }).match(/  <- /g).length, 60);
+    assert.throws(() => store.patch({ path: 'ucp/hub', status: 'superseded' }),
+      /ACTIVE_BACKLINKS [^]*60 active[^]*55 more[^]*allLinks: true/);
 
     // Paging visits every note exactly once, in each mode
     for (const filter of [{ tags: ['lector'] }, { query: 'consumidor' }, { query: 'Consumidor', mode: 'exact' }]) {
@@ -407,7 +496,7 @@ test('self-heals when index.db is corrupted or files change externally on disk',
   }
 });
 
-test('automatically sets and preserves created/updated timestamps across write, patch, overwrite and move', () => {
+test('automatically sets and preserves created/updated timestamps across write, patch and move', () => {
   const dir = mkdtempSync(join(tmpdir(), 'memory-nav-ts-'));
   const store = new MemoryStore(dir);
   try {
@@ -457,16 +546,16 @@ test('automatically sets and preserves created/updated timestamps across write, 
     assert.match(updatedAfterPatch, isoRe);
     assert.notEqual(updatedAfterPatch, oldUpdated);
 
-    // Overwriting preserves created and updates updated
+    // Replacing the body and title preserves created and refreshes updated
     writeFileSync(ruleFile, readFileSync(ruleFile, 'utf-8').replace(`updated: ${updatedAfterPatch}`, `updated: ${oldUpdated}`));
-    store.write({
+    store.patch({
       path: 'ucp/rule',
-      title: 'Rule overwritten',
-      subtitle: 'Keeps original created timestamp',
-      tags: ['ucp'],
+      title: 'Revised rule',
       content: 'Replaced body.',
-      overwrite: true,
     });
+    assert.equal(readRule().title, 'Revised rule');
+    assert.equal(readRule().body, 'Replaced body.');
+    assert.deepEqual(readRule().related, ['ucp/target-moved']);
     assert.equal(readRule().created, oldCreated);
     assert.match(readRule().updated, isoRe);
     assert.notEqual(readRule().updated, oldUpdated);

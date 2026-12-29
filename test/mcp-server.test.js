@@ -41,10 +41,14 @@ test('MCP server exposes all 7 tools and executes full workflow over protocol', 
         ],
       );
 
-      // Every tool that can replace or remove content says so
+      // Creation is purely additive. Changes to existing notes are explicit.
       for (const t of tools.filter(t => !t.annotations.readOnlyHint)) {
-        assert.equal(t.annotations.destructiveHint, true, t.name);
+        assert.equal(t.annotations.destructiveHint, t.name !== 'memory_write', t.name);
+        assert.equal(t.inputSchema.properties.overwrite, undefined);
       }
+      const patch = tools.find(t => t.name === 'memory_patch').inputSchema;
+      assert.equal(patch.properties.content.type, 'string');
+      assert.ok(!patch.required.includes('content'));
 
       const card = await client.callTool({
         name: 'memory_write',
@@ -109,6 +113,15 @@ test('MCP server exposes all 7 tools and executes full workflow over protocol', 
       assert.ok(!readRes.isError);
       assert.match(readRes.content[0].text, /Created: just now\nUpdated: just now/);
       assert.match(readRes.content[0].text, /\[Lines 1-1 of 1\]/);
+
+      const replaced = await client.callTool({
+        name: 'memory_patch', arguments: { path: 'api/orders', content: 'Revised cancellation policy.' },
+      });
+      assert.match(replaced.content[0].text, /^PATCHED api\/orders/);
+      const revised = await client.callTool({ name: 'memory_read', arguments: { path: 'api/orders' } });
+      assert.match(revised.content[0].text, /Orders cancellation contract/);
+      assert.match(revised.content[0].text, /Revised cancellation policy/);
+      assert.doesNotMatch(revised.content[0].text, /CANCELLED/);
 
       const file = join(dir, 'api/orders.md');
       const raw = readFileSync(file, 'utf8');
