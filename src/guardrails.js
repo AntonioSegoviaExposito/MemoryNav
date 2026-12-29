@@ -4,7 +4,33 @@ export const LIMITS = Object.freeze({
   MAX_SUBTITLE_CHARS: 160,
   MAX_TAGS: 6,
   MAX_RELATED: 5,
+  MAX_SOURCES: 5,
+  MAX_SOURCE_CHARS: 80,
 });
+
+/** Reads keep legacy evidence intact even when it exceeds today's write limits. */
+export function sourceIssue(status, source) {
+  if (status === 'accepted' && !source.length) {
+    return 'SOURCE_REQUIRED An accepted note needs at least one reference in "source". Cite the decision or use draft.';
+  }
+  if (source.length > LIMITS.MAX_SOURCES || source.some(ref => [...ref].length > LIMITS.MAX_SOURCE_CHARS)) {
+    return `SOURCE_LIMIT Use up to ${LIMITS.MAX_SOURCES} distinct references of at most ${LIMITS.MAX_SOURCE_CHARS} characters each.`;
+  }
+  return '';
+}
+
+export function validateSources(status, source, previous = []) {
+  if (!Array.isArray(source) || source.some(s => typeof s !== 'string' || !s.trim() || /[\r\n]/.test(s))) {
+    throw new Error('Field "source" must be an array of non-empty, single-line strings, e.g. ["ADR-42", "PR-103"].');
+  }
+  const refs = [...new Set(source.map(s => s.trim()))];
+  const issue = sourceIssue(status, refs);
+  if (issue) throw new Error(issue);
+  if (status === 'superseded' && previous.some(s => !refs.includes(s))) {
+    throw new Error('Keep the existing references when retiring a note. Omit "source" to preserve them.');
+  }
+  return refs;
+}
 
 const ALLOWED_FENCE_LANGS = new Set([
   '',

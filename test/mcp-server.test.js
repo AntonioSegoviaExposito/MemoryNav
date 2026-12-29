@@ -43,7 +43,7 @@ test('MCP server exposes all 7 tools and executes full workflow over protocol', 
 
       // Creation is purely additive. Changes to existing notes are explicit.
       for (const t of tools.filter(t => !t.annotations.readOnlyHint)) {
-        assert.equal(t.annotations.destructiveHint, t.name !== 'memory_write', t.name);
+        assert.equal(t.annotations.destructiveHint, ['memory_patch', 'memory_move', 'memory_delete'].includes(t.name), t.name);
         assert.equal(t.inputSchema.properties.overwrite, undefined);
       }
       const patch = tools.find(t => t.name === 'memory_patch').inputSchema;
@@ -101,6 +101,8 @@ test('MCP server exposes all 7 tools and executes full workflow over protocol', 
       // Timestamps are automatic and not exposed as inputs on write/patch
       for (const name of ['memory_write', 'memory_patch']) {
         const props = tools.find(t => t.name === name).inputSchema.properties;
+        assert.equal(props.source.type, 'array');
+        assert.equal(props.source.items.type, 'string');
         assert.equal(props.created, undefined);
         assert.equal(props.updated, undefined);
       }
@@ -140,6 +142,25 @@ test('MCP server exposes all 7 tools and executes full workflow over protocol', 
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('MCP accepts reference arrays and requires evidence before promoting a draft', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'memory-nav-mcp-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  await withMcpClient(dir, async client => {
+    const path = 'shared/terms';
+    const call = async (name, args) => client.callTool({ name: 'memory_' + name, arguments: { path, ...args } });
+    const note = { title: 'Terms', subtitle: 'Due date', content: 'Pay immediately.', tags: ['payments'] };
+    assert.equal((await call('write', { ...note, source: 'ADR-2' })).isError, true);
+    assert.match((await call('write', { ...note, status: 'draft' })).content[0].text, /CREATED/);
+    const invalid = await call('patch', { status: 'accepted', force: true });
+    assert.equal(invalid.isError, true);
+    assert.match(invalid.content[0].text, /SOURCE_REQUIRED/);
+    const ok = await call('patch', { status: 'accepted', source: ['ADR-2', ' ADR-2 ', 'GH-7'] });
+    assert.match(ok.content[0].text, /PATCHED/);
+    assert.match((await call('read')).content[0].text, /Source: ADR-2 · GH-7\n/);
+    assert.match((await call('search', { mode: 'exact', query: 'GH-7' })).content[0].text, /Source: GH-7/);
+  });
 });
 
 test('MCP server returns helpful ERR when root directory is unconfigured', async () => {

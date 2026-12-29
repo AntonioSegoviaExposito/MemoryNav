@@ -102,7 +102,7 @@ subtitle: "Checkout only completes after the Google Pay token is authorized"
 tags: [ucp, payment, google-pay]
 related: [ucp/flow/complete]
 status: accepted
-source: "ADR-042"
+source: ["ADR-042", "PR-1063"]
 created: 2026-12-23T14:35:12Z
 updated: 2026-12-23T15:02:44Z
 ---
@@ -115,7 +115,7 @@ The subtitle states the rule and where it applies, not the topic, because search
 | Optional field | Meaning |
 |----------------|---------|
 | `status` | `accepted`: team decision to respect. `draft`: not validated yet. `superseded`: history, ranked last and never blocks a new note as a duplicate |
-| `source` | Evidence behind the note (ADR, ticket, PR, meeting) |
+| `source` | Array of 1–5 short references, required for `accepted`, optional for drafts. Omit when retiring a note to keep its evidence |
 | `created` | Set automatically by the server (ISO-8601 UTC) when the note is created and preserved across edits and moves |
 | `updated` | Updated automatically by the server (ISO-8601 UTC) on every `memory_write` and `memory_patch` |
 | `createdEstimated` | Set to `true` when the original creation time had to be estimated |
@@ -135,11 +135,19 @@ These protections remain in effect even with `force: true`.
 - **Occupied paths** — `memory_write` and `memory_move` always reject an occupied destination, including a file that cannot be indexed. Use `memory_patch` for an existing note.
 - **Duplicates** — A new note with the same body as another one, or nearly the same title in the same folder subtree or with two shared tags, within its project, is rejected unless `confirmDistinct: true`.
 
+## Sources
+
+`source` identifies where the knowledge came from. Prefer stable ticket IDs, PR references, ADRs or repository revisions. For a decision, include at least one source when creating it or promoting a draft, for example `memory_patch` with `{"path":"ucp/payment/token","status":"accepted","source":["ADR-042","PR-1063"]}`. A reference records provenance. The agent still checks that it supports the decision.
+
+- Supply an array of single-line, nonempty strings. The server trims surrounding whitespace and deduplicates exact matches in order. It accepts up to five distinct references of 80 characters each. These rules apply even with `force: true`.
+- Omitting `source` in a patch keeps the current list. Providing it replaces the list. Use `[]` to clear a draft. Retired notes keep their prior references.
+- `memory_browse` omits sources. `memory_read` shows all references. `memory_search` includes sources in FTS, exact and regex searches, including `scope: "meta"`, and displays matching references only. For an ID try `{"path":"ucp","mode":"exact","query":"PR-1063"}`.
+
 ## Retiring a note
 
 An active note is any note without `status: superseded`, including drafts and notes with no status. Two checks run under the writer lock before any files change. Both checks apply even with `force: true`.
 
-- **`TARGET_SUPERSEDED`** — A write or patch cannot save a `related` list containing a historical note. This includes reactivating an old note. Read the named target and replace or remove the stale path. Existing Markdown is never repaired automatically on read.
+- **`TARGET_SUPERSEDED`** — A write or patch cannot save a `related` list containing a historical note. This includes reactivating an old note. Read the named target and replace or remove the stale path. Automatic metadata upgrades never choose a replacement for an obsolete link.
 - **`ACTIVE_BACKLINKS`** — A note cannot become historical while any active note links to it. This also protects moves that would redirect active links to a historical note. The error shows the count and up to five source paths. The check covers all sources, including other projects that use a shared note.
 
 Create the replacement notes first. Call `memory_read` on the old note with `allLinks: true`. For each active source, use `memory_patch` to replace its full `related` list, keeping unrelated links and selecting the appropriate replacement or dropping the obsolete link. Then set the old note's status to `superseded`. If another agent added a reference in the meantime, repair it and retry.
@@ -154,15 +162,24 @@ New notes start with no review required. Once **more than six calendar months** 
 2. Read the note and check its claims against current evidence before using them.
 3. Confirm with `memory_patch` and `{"path":"ucp/pago/token","verified":true}`. This can accompany a correction. It clears the reminder and refreshes `updated`, starting a new six-month window. The command does not store a `verified` field or approve a draft.
 
-Before the deadline, ordinary edits refresh `updated` and move the deadline. Once the reminder is active, **only an explicit confirmation clears it**. An edit keeps it pending in the Markdown header so it survives index rebuilds. Reads never rewrite Markdown. Adding or removing the reserved tag manually through the MCP is rejected.
+Before the deadline, ordinary edits refresh `updated` and move the deadline. Once the reminder is active, **only an explicit confirmation clears it**. An edit keeps it pending in the Markdown header so it survives index rebuilds. Adding or removing the reserved tag manually through the MCP is rejected.
 
-Missing, invalid, future or inconsistent timestamps are recovered in memory and repaired on the next save. An unambiguous legacy `date` can supply the creation time. The server uses the remaining valid timestamps and file times for estimates. If neither timestamp is reliable or the dates are reversed, the note needs review. Other frontmatter is preserved.
+Missing, invalid, future or inconsistent timestamps are recovered during index sync. An unambiguous legacy `date` can supply the creation time. The server uses remaining valid timestamps, file times or, as a last resort, the sync time for estimates. If neither timestamp is reliable or the dates are reversed, the note needs review. Other frontmatter is preserved.
 
 ## Concurrent writers
 
 Multiple MCP processes on the same machine can share one local memory root. Each write, patch, move or delete takes the SQLite writer lock **before** synchronizing, reading and modifying files. An append sees the previous writer's changes. When a read needs to refresh the index, it rechecks the files under the same lock. After a 10-second wait for a writer, `WRITE_BUSY` means the operation could not start and can be retried.
 
 External editors do not participate in the lock. SQLite rollback covers the index only. A crash during a multi-file operation can leave partial changes on disk.
+
+## Automatic metadata upgrades
+
+**The first call after upgrading can update Markdown headers across the entire configured root**, even for a project-scoped lookup. Later syncs process new or changed files. Lookups advertise this maintenance to MCP clients. The writer lock covers the scan and atomic file replacement. An already normalized file stays untouched. Body bytes, unknown fields, comments, existing review flags and valid note ages survive the upgrade.
+
+- Old scalar sources become arrays. Spaced ` · ` and ` + ` separators and comma- or semicolon-separated ticket IDs are recognized in legacy strings. List items remain individual references even when they contain commas. Quote references with punctuation.
+- Tags and related paths accept older scalar or block-list forms. Sync normalizes spelling, path extensions, duplicates, status casing, review flags and dates. It never fills in missing evidence or changes a decision's authority.
+- Legacy references above the limits stay searchable in full. These and accepted notes without evidence appear under `needs-verify`. Read the note for `SOURCE_LIMIT` or `SOURCE_REQUIRED`, then patch the references from evidence. A review confirmation alone cannot clear a source problem. Date-based reminders still require explicit verification.
+- Invalid or ambiguous headers such as duplicate keys stay untouched and are reported in browse. A readable note whose header cannot be written (for example a read-only file) can still be indexed in memory.
 
 ## Index
 

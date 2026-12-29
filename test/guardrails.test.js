@@ -131,7 +131,7 @@ test('frontmatter keeps unknown fields verbatim and validates status', () => {
   ].join('\n');
   const note = parseNote(raw);
   assert.equal(note.status, 'accepted');
-  assert.equal(note.source, 'ADR-045');
+  assert.deepEqual(note.source, ['ADR-045']);
   assert.equal(note.extra, 'owner:\n  team: pagos\n  contacts:\n    - ana\n# revisar en enero');
   assert.deepEqual(parseNote(serializeNote(note)), note);
 

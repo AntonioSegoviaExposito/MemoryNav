@@ -87,12 +87,27 @@ function unquoteYamlScalar(raw) {
 function parseInlineArray(raw) {
   const inner = raw.slice(1, -1).trim();
   if (!inner) return [];
-  return inner.split(',').map(unquoteYamlScalar).filter(Boolean);
+  // References can contain commas, quotes and backslashes. Never split inside quotes.
+  const items = [];
+  const token = /\s*("(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^"',][^,]*?)\s*(?:,|$)/y;
+  while (token.lastIndex < inner.length) {
+    const match = token.exec(inner);
+    if (!match) throw new NoteFormatError('Malformed inline list in frontmatter.');
+    items.push(unquoteYamlScalar(match[1]));
+  }
+  return items.filter(Boolean);
+}
+
+// Keep inline comments separate from values, including on block-list entries.
+// A hash inside a quoted reference, URL or ticket number (PR #123) belongs to it.
+function splitComment(value) {
+  const match = value.match(/^("(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|\[.*\]|[^"'\[].*?)\s+(#(?!\d).*)$/);
+  return match ? [match[1].trim(), match[2]] : [value.trim(), ''];
 }
 
 /** Parse the known fields; everything else (other keys with their nested lines, comments) stays verbatim in `extra`. */
 function parseFrontmatterBlock(yamlText) {
-  const fields = {};
+  const fields = Object.create(null);
   const extra = [];
   const lines = yamlText.split('\n');
   let activeListKey = null;
@@ -110,7 +125,9 @@ function parseFrontmatterBlock(yamlText) {
 
     const listMatch = activeListKey && line.match(/^\s*-\s+(.*)$/);
     if (listMatch) {
-      fields[activeListKey].push(unquoteYamlScalar(listMatch[1]));
+      const [value, comment] = splitComment(listMatch[1]);
+      if (comment) extra.push(comment);
+      fields[activeListKey].push(unquoteYamlScalar(value));
       continue;
     }
 
@@ -119,7 +136,9 @@ function parseFrontmatterBlock(yamlText) {
     }
 
     const [, key, rawVal] = kvMatch;
-    const val = rawVal.trim();
+    if (Object.hasOwn(fields, key)) throw new NoteFormatError(`Duplicate frontmatter field "${key}".`);
+    const [val, comment] = splitComment(rawVal);
+    if (comment) extra.push(comment);
     activeListKey = null;
 
     if (!val) {
@@ -137,6 +156,17 @@ function parseFrontmatterBlock(yamlText) {
 
 function textField(value) {
   return cleanSingleLine(Array.isArray(value) ? value.join(', ') : value);
+}
+
+// Only interpret separators in legacy scalars. A quoted list item is one opaque reference.
+function storedSources(value) {
+  if (!value) return [];
+  const refs = Array.isArray(value) ? value : value.split(/\s+[·+]\s+/u).flatMap(part => {
+    // Avoid splitting document titles, URLs and paths such as docs/{a,b}.md.
+    const ids = part.split(/[,;]\s*/);
+    return ids.every(id => /^[\w.-]+[-#]\d+$/.test(id.trim())) ? ids : [part];
+  });
+  return [...new Set(refs.map(ref => ref.trim()).filter(Boolean))];
 }
 
 export function normalizeStatus(value) {
@@ -167,7 +197,8 @@ export function parseNote(rawMarkdown) {
     : typeof fields.tags === 'string' && fields.tags
       ? fields.tags.split(',')
       : [];
-  const tags = normalizeTags(rawTags).filter(tag => tag !== REVIEW_TAG);
+  const normalizedTags = normalizeTags(rawTags);
+  const tags = normalizedTags.filter(tag => tag !== REVIEW_TAG);
 
   let related = [];
   if (fields.related !== undefined) {
@@ -193,11 +224,11 @@ export function parseNote(rawMarkdown) {
     tags,
     related,
     status: normalizeStatus(fields.status),
-    source: textField(fields.source),
+    source: storedSources(fields.source),
     created: textField(fields.created),
     updated: textField(fields.updated),
-    createdEstimated: fields.createdEstimated === 'true',
-    pendingReview: fields[REVIEW_TAG] === 'true',
+    createdEstimated: textField(fields.createdEstimated).toLowerCase() === 'true',
+    pendingReview: normalizedTags.includes(REVIEW_TAG) || textField(fields[REVIEW_TAG]).toLowerCase() === 'true',
     forced: textField(fields.forced),
     extra,
     body: (match[2] ?? '').trim(),
@@ -219,7 +250,7 @@ export function serializeNote({
   tags,
   related = [],
   status = '',
-  source = '',
+  source = [],
   created = '',
   updated = '',
   createdEstimated = false,
@@ -244,7 +275,8 @@ export function serializeNote({
     header.push(`related: [${normRelated.join(', ')}]`);
   }
   if (status) header.push(`status: ${status}`);
-  if (source) header.push(`source: ${JSON.stringify(cleanSingleLine(source))}`);
+  const refs = storedSources(source);
+  if (refs.length) header.push(`source: [${refs.map(ref => JSON.stringify(ref)).join(', ')}]`);
   if (created) header.push(`created: ${cleanSingleLine(created)}`);
   if (updated) header.push(`updated: ${cleanSingleLine(updated)}`);
   if (createdEstimated) header.push('createdEstimated: true');
@@ -254,4 +286,44 @@ export function serializeNote({
   header.push('---');
 
   return `${header.join('\n')}\n\n${cleanBody}\n`;
+}
+
+/** Normalize only known metadata. Keep the original body, line endings, comments and foreign fields. */
+export function upgradeMarkdown(raw, note) {
+  const header = raw.match(/^(\uFEFF?---(\r?\n))([\s\S]*?)(\r?\n---(?:\r?\n|$))/);
+  if (!header || raw.includes('\uFFFD')) return raw;
+  const [, opening, newline, block, closing] = header;
+  const fields = new Map();
+  for (const line of serializeNote({ ...note, extra: '', body: '' }).split('\n')) {
+    const colon = line.indexOf(':');
+    if (colon > 0) fields.set(line.slice(0, colon), line);
+  }
+  const lines = [];
+  let replacingList = false;
+  for (const line of block.split(/\r?\n/)) {
+    const field = line.match(/^([A-Za-z_][\w-]*)\s*:\s*(.*)$/);
+    if (field) {
+      const [, key, value] = field;
+      replacingList = KNOWN_FIELDS.has(key) && !value;
+      if (KNOWN_FIELDS.has(key)) {
+        const [, comment] = splitComment(value);
+        if (fields.has(key)) lines.push(fields.get(key) + (comment ? ' ' + comment : ''));
+        else if (comment) lines.push(comment);
+        fields.delete(key);
+        continue;
+      }
+    }
+    const item = replacingList && line.match(/^\s*-\s+(.*)$/);
+    if (item) {
+      const [, comment] = splitComment(item[1]);
+      if (comment) lines.push(comment);
+    } else {
+      lines.push(line);
+    }
+  }
+  const upgraded = opening + [...lines, ...fields.values()].join(newline) + closing + raw.slice(header[0].length);
+  if (upgraded === raw) return raw;
+  // Never persist a lossy conversion, even for syntax outside the supported YAML subset.
+  const roundTrip = parseNote(upgraded);
+  return Object.keys(roundTrip).every(key => JSON.stringify(roundTrip[key]) === JSON.stringify(note[key])) ? upgraded : raw;
 }

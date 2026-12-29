@@ -151,7 +151,7 @@ test('hits and reads show the parent domain note', () => {
 test('superseded notes rank last and are marked in every mode', () => {
   withSeededStore(store => {
     store.patch({ path: 'ucp/pago', related: [] });
-    store.patch({ path: 'ucp/pago/token', status: 'superseded', source: 'ADR-042' });
+    store.patch({ path: 'ucp/pago/token', status: 'superseded', source: ['ADR-042'] });
     for (const args of [{ query: 'Google Pay' }, { query: 'Google Pay', mode: 'exact' }, { query: 'google.pay', mode: 'regex' }]) {
       const out = store.search({ ...args, path: 'ucp' });
       assert.deepEqual(hitPaths(out), ['ucp/pago', 'ucp/pago/token'], JSON.stringify(args));
@@ -185,7 +185,7 @@ test('only active backlinks block superseding a note, including links from other
     const note = { path, title: 'Rule', subtitle: 'Shared rule', tags: ['test'], content: 'Original rule.' };
     store.write(note);
     for (const [from, status] of [['ucp/pago', 'draft'], ['a_b/nota', 'accepted'], ['axb/nota', undefined]]) {
-      store.patch({ path: from, status, related: [path] });
+      store.patch({ path: from, status, source: ['ADR-45'], related: [path] });
     }
     const file = join(dir, path + '.md');
     const original = readFileSync(file, 'utf8');
@@ -257,8 +257,10 @@ test('patch content replaces only the body, reindexes it and rejects conflicting
   withSeededStore((store, dir) => {
     const path = 'ucp/pago';
     const file = join(dir, path + '.md');
-    const before = readFileSync(file, 'utf8').replace('---\n', '---\nowner: ana\nstatus: draft\nsource: ADR-42\n');
-    writeFileSync(file, before);
+    const legacy = readFileSync(file, 'utf8').replace('---\n', '---\nowner: ana\nstatus: draft\nsource: ADR-42\n');
+    writeFileSync(file, legacy);
+    store.read({ path });
+    const before = readFileSync(file, 'utf8');
     const content = '  Nueva regla.\r\nSegundo párrafo.  ';
     const replace = { path, content };
     for (const edit of [{ append: 'More' }, { oldText: 'Google', newText: 'Other' }]) {
@@ -560,7 +562,7 @@ test('automatically sets and preserves created/updated timestamps across write, 
     assert.match(readRule().updated, isoRe);
     assert.notEqual(readRule().updated, oldUpdated);
 
-    // Legacy valid note without created/updated stays readable and gets timestamps on patch
+    // Legacy valid note without dates gains estimated dates on first read
     const legacyFile = join(dir, 'ucp', 'legacy.md');
     writeFileSync(legacyFile, serializeNote({
       title: 'Legacy note',
@@ -568,9 +570,8 @@ test('automatically sets and preserves created/updated timestamps across write, 
       tags: ['ucp'],
       body: 'Old body.',
     }));
-    const original = readFileSync(legacyFile, 'utf8');
     assert.match(store.read({ path: 'ucp/legacy' }), /NEEDS VERIFICATION/);
-    assert.equal(readFileSync(legacyFile, 'utf8'), original);
+    assert.equal(parseNote(readFileSync(legacyFile, 'utf8')).createdEstimated, true);
     store.patch({ path: 'ucp/legacy', append: 'Now tracked.' });
     const repaired = parseNote(readFileSync(legacyFile, 'utf8'));
     assert.match(repaired.created, isoRe);

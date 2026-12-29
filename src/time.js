@@ -31,12 +31,12 @@ export function recoverTimes(note, { birthtimeMs, mtimeMs } = {}, now = Date.now
   const fileTime = ms => ms > 0 && ms <= now ? ms : null;
   const modified = fileTime(mtimeMs);
   const birth = fileTime(birthtimeMs);
-  const last = updated ?? created ?? modified ?? birth;
+  const last = updated ?? created ?? modified ?? birth ?? now;
   const first = created ?? (birth !== null && birth <= last ? birth : last);
   const reversed = created !== null && updated !== null && updated < created;
   return {
-    created: first === null ? '' : timestamp(first),
-    updated: last === null ? '' : timestamp(reversed ? created : last),
+    created: timestamp(first),
+    updated: timestamp(reversed ? created : last),
     createdEstimated: created === null || Boolean(note.createdEstimated),
     // Filesystem estimates cannot establish that an undated note is current.
     pendingReview: Boolean(note.pendingReview) || (created === null && updated === null) || reversed,

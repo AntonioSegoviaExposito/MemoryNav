@@ -12,14 +12,17 @@ const { version } = JSON.parse(
   readFileSync(new URL('../package.json', import.meta.url), 'utf-8'),
 );
 
-const READ_ONLY = { readOnlyHint: true, openWorldHint: false };
+// Even a lookup can persist an idempotent upgrade of legacy frontmatter.
+const LOOKUP = { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 const CREATE_ONLY = { readOnlyHint: false, destructiveHint: false, openWorldHint: false };
 const DESTRUCTIVE = { readOnlyHint: false, destructiveHint: true, openWorldHint: false };
 
 const SUBTITLE = `The rule itself and where it applies, not the topic: "UCP only accepts Google Pay in the United States", not "Overview of payment methods" (max ${LIMITS.MAX_SUBTITLE_CHARS} chars). Searches and links show it, so readers often need nothing else.`;
-const STATUS = z.enum(STATUSES).optional().describe('"accepted": decision made by the team, to be respected (cite it in `source`). "draft": observation or deduction not validated yet, including anything you inferred from code. "superseded": replaced, kept as history and ranked last. Redirect or remove all active backlinks first (ACTIVE_BACKLINKS).');
+const STATUS = z.enum(STATUSES).optional().describe('"accepted": decision made by the team, requiring at least one reference in `source`. "draft": observation or deduction not validated yet, including anything you inferred from code. "superseded": replaced, kept as history and ranked last. Redirect or remove all active backlinks first (ACTIVE_BACKLINKS).');
 const RELATED = z.array(z.string()).optional().describe(`Up to ${LIMITS.MAX_RELATED} existing notes in the same project or "shared". A superseded target is rejected (TARGET_SUPERSEDED), even with force. On patch, replaces the entire list.`);
-const SOURCE = z.string().max(200).optional().describe('Evidence behind the note: ADR, ticket, PR, meeting or person, e.g. "ADR-042".');
+const SOURCE = z.array(z.string().trim().min(1)).optional().describe(
+  `Up to ${LIMITS.MAX_SOURCES} unique references, each at most ${LIMITS.MAX_SOURCE_CHARS} characters, e.g. ["ADR-042", "PR-1063"]. Required for accepted decisions. Optional for drafts. A patch replaces the list. Omit to keep existing references when retiring a note.`,
+);
 const OFFSET = z.number().int().min(0).optional().describe('Results to skip. Use the `next offset` of the previous response to continue.');
 
 export function createMemoryServer(configuredRoot) {
@@ -36,13 +39,13 @@ export function createMemoryServer(configuredRoot) {
     { name: 'memory-nav', version },
     {
       instructions: [
-        'Agent-managed knowledge tree of concise Markdown notes indexed with SQLite FTS5 and a relation graph.',
+        'Agent-managed knowledge tree of concise Markdown notes indexed with SQLite FTS5 and a relation graph. Index sync automatically upgrades older Markdown headers. Cite sources as short references, e.g. ["ADR-042"].',
         'The first folder of every path is the project, and rules of one project never apply to another. First find yours: memory_browse without `path` lists each project with its repositories. If it has no note about something, say so instead of borrowing the answer from another project. "shared/" holds rules for every project; the project wins when they disagree.',
         'Find before reading: call memory_search (all fields, metadata ranked first) or memory_browse to inspect folders and existing tags. Every hit prints `path · title — subtitle [tags]` so you can triage at a glance and call memory_read only on relevant notes. "Domain rule" lines are the parent notes of the hits: their rules apply too.',
         'Use mode="exact" for literal symbols, endpoints and ticket IDs, or mode="regex" for edge-case patterns.',
         'status=accepted is a team decision to respect, status=draft is provisional, status=superseded no longer applies.',
         'Link only to current notes. Before marking a note superseded, use memory_read with allLinks: true and patch each source still linking to it unless that source is itself superseded.',
-        'The automatic needs-verify tag appears after six calendar months without an update or when dates are unreliable. Check current evidence before relying on a flagged note, including a domain rule. Only memory_patch with verified: true clears the reminder. Confirmation does not change status.',
+        'The automatic needs-verify tag flags stale or unreliable dates and missing or oversized evidence. Check the note first. Correct source warnings with memory_patch. Clear date reminders with verified: true after checking the evidence.',
         `Write one decision per note, without source code: title <= ${LIMITS.MAX_TITLE_CHARS} chars, subtitle <= ${LIMITS.MAX_SUBTITLE_CHARS} chars stating the rule and where it applies, 1-${LIMITS.MAX_TAGS} kebab-case tags, 0-${LIMITS.MAX_RELATED} related note paths, body <= ${LIMITS.MAX_BODY_CHARS} chars with reasons, exceptions and how to verify it. Put the boundaries of a domain in "domain.md" and its decisions in "domain/".`,
         'memory_write only creates notes. Use memory_patch to edit existing notes, including full body replacement with `content`. memory_move requires an unused destination.',
       ].join(' '),
@@ -61,7 +64,7 @@ export function createMemoryServer(configuredRoot) {
 
   register(
     'memory_browse',
-    READ_ONLY,
+    LOOKUP,
     {
       title: 'Browse memory tree and tags',
       description: [
@@ -81,7 +84,7 @@ export function createMemoryServer(configuredRoot) {
 
   register(
     'memory_search',
-    READ_ONLY,
+    LOOKUP,
     {
       title: 'Search notes by metadata, content, exact text or regex',
       description: [
@@ -89,12 +92,12 @@ export function createMemoryServer(configuredRoot) {
         '- `mode: "fts"` (default): BM25 word search ignoring accents, plurals and filler words. Metadata hits rank above body hits, and short words or acronyms rank whole-word hits first. If no note has every term, it shows partial matches and names the terms found in no note.',
         '- `mode: "exact"`: literal substring match (ideal for class/method names, endpoints, error codes, IDs).',
         '- `mode: "regex"`: regular-expression search for edge-case patterns.',
-        'A line under a hit quotes the body when the match is not visible in the metadata. Superseded notes come last. Pass `tags` without `query` to list every note carrying those tags.',
+        'Only matching source references are shown. A line under a hit quotes the body when the match is not visible in the metadata. Superseded notes come last. Pass `tags` without `query` to list every note carrying those tags.',
       ].join('\n'),
       inputSchema: {
         query: z.string().optional().describe('Search terms, literal string (`mode: "exact"`), or regular expression (`mode: "regex"`). Optional if `tags` is set.'),
         mode: z.enum(['fts', 'exact', 'regex']).optional().describe('Search engine: "fts" (default, BM25), "exact" (literal substring), or "regex" (regular expression).'),
-        scope: z.enum(['meta', 'all']).optional().describe('"all" (default) searches every field; "meta" only title, subtitle, tags and path.'),
+        scope: z.enum(['meta', 'all']).optional().describe('"all" (default) searches every field; "meta" only title, subtitle, tags, source and path.'),
         path: z.string({ required_error: '`path` is required: call memory_browse without arguments to list the projects.' })
           .describe('Your project ("ucp") or a folder inside it ("ucp/flujo"). Shared rules are always included, in their own section. Pass "*" only when the task is about several projects.'),
         tags: z.array(z.string()).optional().describe('Require all these tags. Use ["needs-verify"] to find notes due for review.'),
@@ -108,10 +111,10 @@ export function createMemoryServer(configuredRoot) {
 
   register(
     'memory_read',
-    READ_ONLY,
+    LOOKUP,
     {
       title: 'Read a memory note and its relation graph',
-      description: 'Read a note by path with metadata, relative creation and update times, review warnings, parent domain rules, outgoing `related` links, incoming `Backlinks` (five of each unless `allLinks`), and the full Markdown body (or a 1-based line slice via `from`/`lines`).',
+      description: 'Read a note by path with metadata, source references, relative creation and update times, review warnings, parent domain rules, outgoing `related` links, incoming `Backlinks` (five of each unless `allLinks`), and the full Markdown body (or a 1-based line slice via `from`/`lines`).',
       inputSchema: {
         path: z.string().describe('Note path relative to root (with or without `.md`), e.g. "ucp/pago/token".'),
         from: z.number().int().min(1).optional().describe('Optional 1-based starting line of the body.'),
@@ -144,7 +147,7 @@ export function createMemoryServer(configuredRoot) {
         content: z.string().describe(`Concise Markdown body: reasons, exceptions and how to verify the rule (max ${LIMITS.MAX_BODY_CHARS} chars, no source code).`),
         newProject: z.boolean().optional().describe('Required to start a project: `path` is its name alone ("ucp"), `subtitle` says what it is and names its repositories, and `content` sets its limits. Its notes then go in "ucp/...".'),
         confirmDistinct: z.boolean().optional().describe('Save although a possible duplicate was reported, after checking that it is a different decision (default false).'),
-        force: z.boolean().optional().describe('Bypass length, count and source-code guardrails when you are certain (default false).'),
+        force: z.boolean().optional().describe('Bypass content and metadata size checks and the code detector. Source and link rules still apply.'),
       },
     },
     (s, args) => s.write(args),
@@ -171,7 +174,7 @@ export function createMemoryServer(configuredRoot) {
         newText: z.string().optional().describe('Replacement text for `oldText` (pass "" to delete `oldText`).'),
         append: z.string().optional().describe('Markdown block to append at the end of the body.'),
         verified: z.literal(true).optional().describe('After checking current evidence, pass true to clear needs-verify and restart the six-month window. Can be used alone. Refreshes updated without changing status.'),
-        force: z.boolean().optional().describe('Bypass length, count and source-code guardrails when you are certain (default false).'),
+        force: z.boolean().optional().describe('Bypass content and metadata size checks and the code detector. Source and link rules still apply.'),
       },
     },
     (s, args) => s.patch(args),

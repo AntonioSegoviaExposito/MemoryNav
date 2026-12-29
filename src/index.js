@@ -1,20 +1,22 @@
 import { mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { parseStoredNote } from './note.js';
+import { atomicWrite } from './files.js';
+import { sourceIssue } from './guardrails.js';
+import { parseStoredNote, upgradeMarkdown } from './note.js';
 import { REVIEW_TAG, reviewDueMs } from './time.js';
 import { INDEX_DIR, isUnderSubtree, normalizeNotePath, normalizeTreePath, resolveSafePath } from './paths.js';
 import { ftsQuery, locateTerm, parseTerms, termsIn, titleStems } from './terms.js';
 
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4;
 const SQLITE_BUSY = 5;
 const SQLITE_CORRUPT = 11;
 const SQLITE_NOTADB = 26;
 
-// bm25 weights: path, path_tokens, title, subtitle, tags, body.
-const FTS_WEIGHTS = '0.0, 4.0, 12.0, 6.0, 10.0, 1.0';
+// bm25 weights: path, path_tokens, title, subtitle, tags, source, body.
+const FTS_WEIGHTS = '0.0, 4.0, 12.0, 6.0, 10.0, 5.0, 1.0';
 // Ranking of literal and regex hits by the field where they appear.
-const FIELD_PRIORITY = { title: 40, tags: 30, subtitle: 20, path: 10, body: 1 };
+const FIELD_PRIORITY = { title: 40, tags: 30, subtitle: 20, path: 10, source: 15, body: 1 };
 const MAX_SIMILAR = 3;
 const DUPLICATE_TITLE_OVERLAP = 0.6;
 export const IDENTICAL_CONTENT = 'identical content';
@@ -131,6 +133,7 @@ export class MemoryIndex {
     this.db = null;
     this.writing = false;
     this.stmts = null;
+    this.upgradeWarnings = new Map();
     this.invalidFiles = new Map(); // relPath -> error message
   }
 
@@ -180,6 +183,7 @@ export class MemoryIndex {
         subtitle TEXT NOT NULL,
         tags_json TEXT NOT NULL,
         related_json TEXT NOT NULL,
+        source_json TEXT NOT NULL,
         status TEXT,
         updated TEXT NOT NULL,
         review_due_ms INTEGER NOT NULL,
@@ -211,6 +215,7 @@ export class MemoryIndex {
         title,
         subtitle,
         tags,
+        source,
         body,
         tokenize="unicode61 remove_diacritics 2"
       );
@@ -226,13 +231,13 @@ export class MemoryIndex {
       selectRowid: db.prepare('SELECT rowid FROM notes WHERE path = ?'),
       getNote: db.prepare(`SELECT ${META} FROM notes n WHERE path = ?`),
       insertNote: db.prepare(`
-        INSERT INTO notes (path, title, subtitle, tags_json, related_json, status, updated, review_due_ms, body, char_count, mtime_ms, size)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO notes (path, title, subtitle, tags_json, related_json, source_json, status, updated, review_due_ms, body, char_count, mtime_ms, size)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `),
       deleteNote: db.prepare('DELETE FROM notes WHERE path = ?'),
       insertFts: db.prepare(`
-        INSERT INTO notes_fts (rowid, path, path_tokens, title, subtitle, tags, body)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO notes_fts (rowid, path, path_tokens, title, subtitle, tags, source, body)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       `),
       deleteFts: db.prepare('DELETE FROM notes_fts WHERE rowid = ?'),
       insertTag: db.prepare('INSERT OR IGNORE INTO note_tags (path, tag) VALUES (?, ?)'),
@@ -308,7 +313,7 @@ export class MemoryIndex {
   }
 
   _upsertRow(record) {
-    const { path, title, subtitle, tags, related, status, body, mtimeMs, size } = record;
+    const { path, title, subtitle, tags, related, source = [], status, body, mtimeMs, size } = record;
     this._removeRow(path);
     const info = this.stmts.insertNote.run(
       path,
@@ -316,9 +321,10 @@ export class MemoryIndex {
       subtitle,
       JSON.stringify(tags),
       JSON.stringify(related),
+      JSON.stringify(source),
       status || null,
       record.updated,
-      reviewDueMs(record),
+      sourceIssue(status, source) ? 0 : reviewDueMs(record),
       body,
       body.length,
       mtimeMs,
@@ -332,6 +338,7 @@ export class MemoryIndex {
       title,
       subtitle,
       tags.join(' '),
+      source.join(' '),
       body,
     );
     for (const tag of tags) {
@@ -344,6 +351,7 @@ export class MemoryIndex {
 
   upsertOne(record) {
     this.withWrite(() => {
+      this.upgradeWarnings.delete(record.path);
       this.invalidFiles.delete(`${record.path}.md`);
       this._upsertRow(record);
     });
@@ -437,6 +445,21 @@ export class MemoryIndex {
       try {
         const raw = readFileSync(item.fullPath, 'utf-8');
         const note = parseStoredNote(raw, item);
+        // Repairs run only on changed files under the same lock as ordinary edits.
+        // Index the NEW stat so future queries do not reprocess a migrated file.
+        this.upgradeWarnings.delete(item.path);
+        try {
+          const upgraded = upgradeMarkdown(raw, note);
+          if (upgraded !== raw) {
+            const file = resolveSafePath(this.rootDir, item.relFile);
+            const st = atomicWrite(file, upgraded, raw);
+            item.mtimeMs = st.mtimeMs;
+            item.size = st.size;
+          }
+        } catch (err) {
+          // The original is still readable, e.g. a read-only Markdown file.
+          this.upgradeWarnings.set(item.path, err.message);
+        }
         parsedUpdates.push({
           path: item.path,
           ...note,
@@ -564,7 +587,7 @@ export class MemoryIndex {
 
   _ftsWhere({ match, scope, prefix, tags }) {
     const { clauses, params } = noteFilters({ prefix, tags });
-    const expr = scope === 'meta' ? `{path_tokens title subtitle tags} : (${match})` : match;
+    const expr = scope === 'meta' ? `{path_tokens title subtitle tags source} : (${match})` : match;
     return {
       from: `
         FROM notes_fts
@@ -589,7 +612,7 @@ export class MemoryIndex {
     }
     order.push(`bm25(notes_fts, ${FTS_WEIGHTS})`, 'n.path');
     return this.db.prepare(`
-      SELECT ${META}, n.body
+      SELECT ${META}, n.source_json, n.body
       ${from}
       ORDER BY ${order.join(', ')}
       LIMIT ? OFFSET ?
@@ -636,6 +659,18 @@ export class MemoryIndex {
         for (const term of hits) seen.add(term);
       }
 
+      const full = [];
+      const source = JSON.parse(row.source_json).filter(ref => {
+        const hits = termsIn(ref, terms);
+        for (const term of hits) seen.add(term);
+        if (hits.length === terms.length) full.push(ref);
+        return hits.length > 0;
+      });
+      if (source.length) {
+        matchedIn.push('source');
+        // A query for PR-1063 should not quote PR-800 just because both contain "PR".
+        meta.source = full.length ? full : source;
+      }
       // The body only earns a snippet when it explains a term that the metadata does not show.
       const unseen = scope === 'all' ? terms.filter(t => !seen.has(t)) : [];
       const at = unseen.length ? locateTerm(row.body, unseen) : null;
@@ -665,7 +700,7 @@ export class MemoryIndex {
   _scan(mode, { scope, prefix, tags, limit, offset }, find) {
     const { clauses, params } = noteFilters({ prefix, tags });
     const rows = this.db.prepare(`
-      SELECT ${META}, n.body
+      SELECT ${META}, n.source_json, n.body
       FROM notes n
       ${clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''}
     `).all(...params);
@@ -686,6 +721,17 @@ export class MemoryIndex {
         priority += FIELD_PRIORITY[name];
         matches += count;
         if (name === 'body') Object.assign(item, snippetAt(text, first));
+      }
+      // Test each reference separately so matches cannot span two unrelated IDs.
+      const source = JSON.parse(row.source_json).filter(ref => {
+        const { count } = find(ref);
+        matches += count;
+        return count > 0;
+      });
+      if (source.length) {
+        item.source = source;
+        item.matchedIn.push('source');
+        priority += FIELD_PRIORITY.source;
       }
       if (matches > 0) hits.push({ priority, matches, item });
     }

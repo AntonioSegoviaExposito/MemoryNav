@@ -9,7 +9,7 @@ import { relativeTime, reviewDueMs } from '../src/time.js';
 
 const path = 'app/limits';
 const rule = {
-  path, title: 'Transfer limits', subtitle: 'Maximum amount', status: 'accepted', source: 'ADR-10',
+  path, title: 'Transfer limits', subtitle: 'Maximum amount', status: 'accepted', source: ['ADR-10'],
   tags: ['payments', 'bank', 'region', 'limits', 'transfers', 'usd'], content: 'Payment conditions.',
 };
 
@@ -106,7 +106,7 @@ test('only verified: true clears a pending reminder, including after body replac
   assert.doesNotMatch(raw(), /^(verified|needs-verify):/m);
 });
 
-test('recover dates safely during reads and persist repairs on the next edit', t => {
+test('recover and persist legacy dates once on the first query', t => {
   const { root, store, at } = fixture(t);
   at('2025-03-01T12:00:00Z');
   mkdirSync(join(root, 'app'));
@@ -126,7 +126,11 @@ test('recover dates safely during reads and persist repairs on the next edit', t
     const read = store.read({ path });
     assert.match(read, /NEEDS VERIFICATION/);
     assert.doesNotMatch(read, /Invalid Date|NaN|yesterday|2124/);
-    assert.equal(readFileSync(file, 'utf8'), original);
+    const upgraded = readFileSync(file, 'utf8');
+    assert.equal(parseNote(upgraded).created, created);
+    assert.ok(reviewDueMs(parseNote(upgraded)) < Date.now());
+    store.read({ path });
+    assert.equal(readFileSync(file, 'utf8'), upgraded);
     store.patch({ path, addTags: ['edited'] });
     const note = parseNote(readFileSync(file, 'utf8'));
     assert.equal(note.created, created);

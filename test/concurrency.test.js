@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -37,7 +37,16 @@ test('independent MCP processes preserve every acknowledged append and link chan
     await Promise.all(clients.map(client => client.connect(
       new StdioClientTransport({ command: process.execPath, args: [server, root] }),
     )));
-    const expected = [seed.content];
+    // Race first-use migration against a body edit. Every lookup must see the reference.
+    const file = join(root, path + '.md');
+    writeFileSync(file, readFileSync(file, 'utf8').replace('---\n', '---\nsource: ADR-42 · PR-8\n'));
+    await Promise.all(clients.map(async (_, i) => {
+      if (i === 0) return call(i, 'patch', { path, append: 'During upgrade' });
+      const hits = await call(i, 'search', { path: 'shared', query: 'ADR-42', mode: 'exact' });
+      assert.match(hits, /Source: ADR-42/);
+    }));
+    assert.match(readFileSync(file, 'utf8'), /source: \["ADR-42", "PR-8"\]/);
+    const expected = [seed.content, 'During upgrade'];
     // Reproduce the two-client loss, then put eight writers on the same file.
     for (const [count, rounds] of [[2, 30], [8, 5]]) {
       for (let round = 0; round < rounds; round++) {

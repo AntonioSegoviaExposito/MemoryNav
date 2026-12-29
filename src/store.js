@@ -11,7 +11,8 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { dirname } from 'node:path';
-import { validateNote } from './guardrails.js';
+import { atomicWrite } from './files.js';
+import { sourceIssue, validateSources, validateNote } from './guardrails.js';
 import { IDENTICAL_CONTENT, MemoryIndex } from './index.js';
 import {
   cleanSingleLine,
@@ -38,20 +39,10 @@ const MAX_SHARED_HITS = 5;
 const MAX_DOMAIN_NOTES = 3;
 const BROWSE_LIMIT = 50;
 
-let tmpCounter = 0;
-
 /** Create a file, failing with EEXIST instead of replacing one that is already there. */
 function exclusiveWrite(filePath, content) {
   mkdirSync(dirname(filePath), { recursive: true });
   writeFileSync(filePath, content, { encoding: 'utf-8', flag: 'wx' });
-  return statSync(filePath);
-}
-
-function atomicWrite(filePath, content) {
-  mkdirSync(dirname(filePath), { recursive: true });
-  const tmpPath = `${filePath}.${process.pid}.${++tmpCounter}.tmp`;
-  writeFileSync(tmpPath, content, 'utf-8');
-  renameSync(tmpPath, filePath);
   return statSync(filePath);
 }
 
@@ -120,7 +111,8 @@ function describeNote(note) {
 function describeHit(item) {
   const where = item.matchedIn?.length ? `  (in: ${item.matchedIn.join(', ')})` : '';
   const quote = item.snippet ? `\n  L${item.line}: ${item.snippet}` : '';
-  return `${describeNote(item)}${where}${quote}`;
+  const evidence = item.source?.length ? `\n  Source: ${item.source.join(' · ')}` : '';
+  return `${describeNote(item)}${where}${evidence}${quote}`;
 }
 
 /** "3 hits", or "15 of 60 hits  ·  offset=0  ·  next offset=15" when the page is partial. */
@@ -293,6 +285,8 @@ export class MemoryStore {
       lines.push('', `TAGS  ${topTags.map(t => `${t.tag} (${t.count})`).join(', ')}`);
     }
 
+    const skipped = [...this.index.upgradeWarnings.keys()].filter(path => isUnderSubtree(path, prefix));
+    if (skipped.length) lines.push('', `WARN  Metadata normalized in memory only for ${skipped.length} note(s): ${skipped.slice(0, 5).join(', ')}`);
     const scopedInvalid = [...this.index.invalidFiles.keys()].filter(rel =>
       !prefix || rel.startsWith(`${prefix}/`) || rel === `${prefix}.md`,
     );
@@ -384,7 +378,7 @@ export class MemoryStore {
       }
       lines.push(`No matching notes${prefix ? ` in "${prefix}"` : ''}.`);
       if (scope === 'meta') {
-        lines.push('Only title, subtitle, tags and path were searched: drop `scope: "meta"` to include note bodies.');
+        lines.push('Only title, subtitle, tags, source and path were searched: drop `scope: "meta"` to include note bodies.');
       } else if (prefix.includes('/') || filterTags.length) {
         lines.push(`Try the whole project (\`path: "${projectOf(prefix) || '*'}"\`), remove \`tags\`, or call memory_browse to inspect the tree.`);
       } else if (mode === 'fts') {
@@ -440,7 +434,8 @@ export class MemoryStore {
 
     const note = this._load(normPath);
     const now = Date.now();
-    const needsReview = reviewDueMs(note) < now;
+    const issue = sourceIssue(note.status, note.source);
+    const needsReview = Boolean(issue) || reviewDueMs(note) < now;
     const bodyLines = note.body.split('\n');
     const totalLines = bodyLines.length;
 
@@ -453,10 +448,13 @@ export class MemoryStore {
     if (note.status) {
       out.push(`Status: ${note.status}${note.status === 'superseded' ? ' (historical: do not apply)' : ''}`);
     }
-    if (note.source) out.push(`Source: ${note.source}`);
+    if (note.source.length) out.push(`Source: ${note.source.join(' · ')}`);
+    if (issue) out.push(`WARN ${issue} Repair with memory_patch.`);
+    const upgradeWarning = this.index.upgradeWarnings.get(normPath);
+    if (upgradeWarning) out.push(`WARN Metadata normalized in memory only. ${upgradeWarning}`);
     out.push(`Created: ${relativeTime(note.created, now)}${note.createdEstimated ? ' (estimated)' : ''}`);
     out.push(`Updated: ${relativeTime(note.updated, now)}`);
-    if (needsReview) {
+    if (needsReview && !issue) {
       out.push('NEEDS VERIFICATION: Check current evidence before relying on this note. Confirm with memory_patch and verified: true.');
     }
     if (note.forced) out.push(`Forced: saved over the guardrails (${note.forced})`);
@@ -619,7 +617,7 @@ export class MemoryStore {
       tags: normTags,
       related: normRelated,
       status: nextStatus,
-      source: cleanSingleLine(source),
+      source: validateSources(nextStatus, source ?? []),
       ...editTimes(),
       forced: warnings.join('; '),
       body: cleanBody,
@@ -765,11 +763,16 @@ export class MemoryStore {
       tags: nextTags,
       related: nextRelated,
       status: nextStatus,
-      source: source !== undefined ? cleanSingleLine(source) : existing.source,
+      source: source === undefined ? existing.source : validateSources(nextStatus, source, existing.source),
       ...editTimes(existing, verified === true),
       forced: warnings.join('; '),
       body: nextBody,
     };
+    // Unrelated edits may preserve long legacy references, but never approve or verify them.
+    if (source === undefined && (nextStatus === 'accepted' || verified)) {
+      const issue = sourceIssue(nextStatus, note.source);
+      if (issue) throw new Error(issue);
+    }
     this._save(normPath, note);
 
     const out = [
